@@ -3057,7 +3057,11 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
             .map { it.substringBeforeLast('.') }
             .filter { st -> !st.startsWith("network_", true) && !st.endsWith("_network", true) }
             .distinct()
-        val rows = stems.map { stem ->
+        // List them in the order the map draws them, top layer first (LayerStyle.match: saved order, then the
+        // layers not saved yet, alphabetically), not in the folder's alphabetical order.
+        val drawOrder = org.forestnav.app.map.LayerStyle.match(stems.map { "$it.shp" }, saved).ordered
+            .map { it.file.substringBeforeLast('.') }
+        val rows = drawOrder.distinct().map { stem ->
             saved.firstOrNull { it.name.equals(stem, true) }
                 ?: org.forestnav.app.map.LayerStyle.LayerSpec(
                     name = stem,
