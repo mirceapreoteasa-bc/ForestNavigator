@@ -169,6 +169,32 @@ object Geodesy {
     fun distanceProjectedM(e1: Double, n1: Double, e2: Double, n2: Double): Double =
         hypot(e2 - e1, n2 - n1)
 
+    /** Convert a true bearing (degrees) to a magnetic bearing given a declination. */
+    fun trueToMagnetic(trueBearing: Double, declinationDeg: Double): Double {
+        val mag = trueBearing - declinationDeg
+        return MapTransform.normaliseBearing(mag)
+    }
+
+    /** Convert a magnetic bearing (degrees) to a true bearing given a declination. */
+    fun magneticToTrue(magneticBearing: Double, declinationDeg: Double): Double {
+        val true_ = magneticBearing + declinationDeg
+        return MapTransform.normaliseBearing(true_)
+    }
+
+    /**
+     * Lightweight regional declination estimator (degrees East positive).
+     * Returns approximate magnetic declination for a given lat/lon.
+     * This is a simplified model; for production use, use WMM or android.hardware.GeomagneticField.
+     */
+    fun estimateDeclination(latDeg: Double, lonDeg: Double): Double {
+        // Simplified model: declination varies roughly with longitude
+        // BC (lon ~ -123) has ~+16° E declination
+        // This is a rough approximation for unit-test/offline use only
+        val base = -lonDeg * 0.1 // rough east-west variation
+        val latFactor = (latDeg - 45.0) * 0.2
+        return base + latFactor
+    }
+
     /**
      * Perpendicular distance in metres from point (px,py) to segment (ax,ay)-(bx,by).
      * Also returns the parametric position of the closest point along the segment.

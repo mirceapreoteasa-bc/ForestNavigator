@@ -1,5 +1,8 @@
 package org.forestnav.app.map
 
+import kotlin.math.roundToInt
+import org.gcap.core.nav.Utm
+
 import kotlin.math.abs
 import android.content.Context
 import android.graphics.Bitmap
@@ -41,6 +44,7 @@ class MapCanvasView @JvmOverloads constructor(
     ) {
         /** Working CRS; WGS84 layers are converted to UTM metres at load. */
         var crs: Utm.Crs = Utm.Crs.UTM_METERS
+        var southern: Boolean = false
 
         /**
          * The UTM zone this layer is authored in. A layer from a neighbouring zone is
@@ -296,6 +300,21 @@ class MapCanvasView @JvmOverloads constructor(
     var showNorthArrow: Boolean = true
 
     /**
+     * The navigation dial (trail and road; the helicopter keeps its small north arrow).
+     * Held by the host on every draw, because both the size and the two arrows depend on
+     * the mode and on the current fix. Null when the map should show no dial.
+     */
+    var navDial: NavDial? = null
+
+    /** What the Suunto-style dial shows. */
+    class NavDial(
+        val mode: org.gcap.core.nav.NavMode,
+        val travelDeg: Double?,
+        val targetDeg: Double?,
+        val maneuver: org.gcap.core.nav.RouteGuidance.Maneuver?,
+    )
+
+    /**
      * Pan mode. When false the host is following a position and a drag is ignored.
      * [MapActivity] clears this as soon as the user starts dragging, so panning works
      * without arming anything when not following.
@@ -362,6 +381,9 @@ class MapCanvasView @JvmOverloads constructor(
 
     /** Fired after each pan step so the host can reload the viewport. */
     var onPan: (() -> Unit)? = null
+
+    /** The finger left the screen after a drag. */
+    var onPanEnd: (() -> Unit)? = null
         set(v) { field = v; invalidate() }
 
     var onMapTap: ((e: Double, n: Double) -> Unit)? = null
@@ -411,7 +433,7 @@ class MapCanvasView @JvmOverloads constructor(
      * unresponsive if input waits about five seconds, so a frame is capped well below
      * that and the remainder is finished on the next one.
      */
-    private val FRAME_BUDGET_MS = 90L
+    private val FRAME_BUDGET_MS = 16L
     private var renderDeferred = false
 
 
@@ -483,18 +505,11 @@ class MapCanvasView @JvmOverloads constructor(
     private var rasterBounds: DoubleArray? = null
     private var rasterStamp: String? = null
 
-    /**
-     * Set the decoded basemap, tagged with what produced it.
-     *
-     * The stamp is what stops a decode that finished after the crew had already moved
-     * on from being drawn in the wrong place: a stale tile is worse than none, because
-     * it looks like real ground.
-     */
+    /** Set the decoded basemap, tagged with the view it was decoded for. */
     fun setRaster(bitmap: android.graphics.Bitmap?, bounds: DoubleArray?, stamp: String?) {
-        if (stamp != rasterStamp && rasterStamp != null && stamp != null) {
-            // the view has moved on since this was decoded; refuse it
-            return
-        }
+        // Whether a decode is stale is the caller's to decide (MapActivity drops any whose ticket is not the newest).
+        // Refusing here every stamp unlike the last one kept the first picture for good: zoomed in, the basemap was
+        // the start-up view enlarged; zoomed out, a small square of it.
         rasterBitmap = bitmap
         rasterBounds = bounds
         rasterStamp = stamp
@@ -507,18 +522,25 @@ class MapCanvasView @JvmOverloads constructor(
         return world[0] >= b[0] && world[2] <= b[2] && world[1] >= b[1] && world[3] <= b[3]
     }
 
+    private val rasterMatrix = android.graphics.Matrix()
+
     private fun drawRaster(canvas: Canvas) {
         val bmp = rasterBitmap ?: return
         val b = rasterBounds ?: return
         val t = transform()
-        val p0 = t.worldToScreen(b[0], b[3])
-        val p1 = t.worldToScreen(b[2], b[1])
-        if (!p0[0].isFinite() || !p1[0].isFinite()) return
-        // the bitmap was decoded for a sub-window of the screen; scale it into place
-        val dest = android.graphics.RectF(
-            p0[0].toFloat(), p0[1].toFloat(), p1[0].toFloat(), p1[1].toFloat(),
+        val nw = t.worldToScreen(b[0], b[3])
+        val ne = t.worldToScreen(b[2], b[3])
+        val sw = t.worldToScreen(b[0], b[1])
+        if (!nw[0].isFinite() || !ne[0].isFinite() || !sw[0].isFinite()) return
+        // Placed by three corners, so it turns with the map. A rectangle from two corners drew nothing once the map
+        // was course-up or compass-up: the corners crossed and the rectangle came out inside out.
+        val w = bmp.width.toFloat(); val h = bmp.height.toFloat()
+        rasterMatrix.setPolyToPoly(
+            floatArrayOf(0f, 0f, w, 0f, 0f, h), 0,
+            floatArrayOf(nw[0].toFloat(), nw[1].toFloat(), ne[0].toFloat(), ne[1].toFloat(), sw[0].toFloat(), sw[1].toFloat()), 0,
+            3,
         )
-        canvas.drawBitmap(bmp, null, dest, bgPaint.apply { isFilterBitmap = true })
+        canvas.drawBitmap(bmp, rasterMatrix, bgPaint.apply { isFilterBitmap = true })
     }
 
     // ---- navigation route overlay ----
@@ -786,7 +808,7 @@ class MapCanvasView @JvmOverloads constructor(
 
     /** Ground rectangle currently visible, isotropic. */
     fun windowMeters(): Pair<Double, Double> {
-        return ZoomScale.windowMeters(scaleDenominator, width, height)
+        return ZoomScale.windowMeters(scaleDenominator, width.coerceAtLeast(1), height.coerceAtLeast(1))
     }
 
     /**
@@ -826,6 +848,7 @@ class MapCanvasView @JvmOverloads constructor(
     fun viewportBounds(): DoubleArray = transform().viewportBounds()
 
     override fun onDraw(canvas: Canvas) {
+        if (width <= 0 || height <= 0) return
         val w = width.toFloat(); val h = height.toFloat()
         canvas.drawRect(0f, 0f, w, h, bgPaint)
         if (!started) {
@@ -873,14 +896,17 @@ class MapCanvasView @JvmOverloads constructor(
             val big = layer.shapes.size >= CACHE_MIN_SHAPES
             val needsRender = !big || layer.dirty || bmp == null || bmp.width != width || bmp.height != height
             if (big && needsRender) {
-                // out of time: blit whatever is cached and come back next frame
+                // Out of time: blit whatever is cached and come back next frame. The rest of the frame is still
+                // drawn: returning here also dropped the GPS marker, the route, the dial and every readout for as
+                // long as a zoom took to re-render, which on a slow phone was seconds.
                 if (android.os.SystemClock.uptimeMillis() > frameDeadline) {
                     bmp?.takeIf { it.width == width && it.height == height }
                         ?.let { canvas.drawBitmap(it, 0f, 0f, null) }
-                    if (renderDeferred) return
-                    renderDeferred = true
-                    postInvalidateDelayed(FRAME_BUDGET_MS)
-                    return
+                    if (!renderDeferred) {
+                        renderDeferred = true
+                        postInvalidateDelayed(FRAME_BUDGET_MS)
+                    }
+                    continue
                 }
                 // Free room before allocating a new full-screen bitmap.
                 trimCaches(keep = layer)
@@ -924,6 +950,8 @@ class MapCanvasView @JvmOverloads constructor(
             }
         }
 
+        drawLiveTrack(canvas)
+
         // GPS marker + accuracy
         if (haveGps) {
             worldToScreen(gpsE, gpsN, p1)
@@ -957,7 +985,73 @@ class MapCanvasView @JvmOverloads constructor(
 
         drawNavRoute(canvas)
         drawFlightPlan(canvas)
+        drawNavDial(canvas)
         drawOverlays(canvas)
+    }
+
+    // ---- navigation dial (trail and road) ----------------------------------------
+
+    /**
+     * The Suunto-style dial: a semi-transparent disc in the top-right corner holding the
+     * red travel arrow and the green destination arrow, with north ticks. Its width is a
+     * fraction of the map pane — 27% on foot, 25% in a vehicle — which keeps it legible
+     * without taking over the map; the alpha lets the layers underneath show through.
+     */
+    /**
+     * Radius in pixels: 27% of the pane width on foot, 25% in a vehicle. The width is already in pixels; multiplying
+     * it by the density as well made the dial most of the pane on a phone. The floor keeps it legible on a narrow pane.
+     */
+    private fun navDialRadius(dial: NavDial): Float {
+        val d = resources.displayMetrics.density
+        val frac = if (dial.mode == org.gcap.core.nav.NavMode.ROAD) 0.25f else 0.27f
+        return (width * frac / 2f).coerceIn(40f * d, 200f * d)
+    }
+
+    private fun drawNavDial(canvas: Canvas) {
+        val dial = navDial ?: return
+        val d = resources.displayMetrics.density
+        val dialR = navDialRadius(dial)
+        val pad: Float = 10f * d
+        val cx: Float = width - pad - dialR - 10f * d
+        val cy: Float = pad + dialR + 18f * d
+        val disc = Paint().apply { color = 0xB3FFFFFF.toInt(); style = Paint.Style.FILL }
+        canvas.drawCircle(cx, cy, dialR, disc)
+        val ring = Paint().apply { color = 0xFF1B1B1B.toInt(); style = Paint.Style.STROKE; strokeWidth = 2f * d }
+        canvas.drawCircle(cx, cy, dialR, ring)
+        // north ticks, drawn from the centre out so the letters stay readable at any size
+        val tickLen = dialR * 0.7f
+        val tickPaint = Paint().apply { color = 0xFF444444.toInt(); strokeWidth = 2f * d; setAntiAlias(true) }
+        // The ticks and letters turn with the map, as the arrows do: they used to stay put and had N and S swapped.
+        val axis = transform().screenAxisBearing()
+        fun tick(bearingDeg: Double, len: Float, paint: Paint) {
+            val rel = org.gcap.core.nav.MapTransform.normaliseBearing(bearingDeg - axis)
+            val dx = kotlin.math.sin(Math.toRadians(rel)).toFloat()
+            val dy = -kotlin.math.cos(Math.toRadians(rel)).toFloat()
+            canvas.drawLine(cx - dx * (len * 0.25f), cy - dy * (len * 0.25f), cx + dx * len, cy + dy * len, paint)
+        }
+        tick(0.0, tickLen, tickPaint)
+        tick(90.0, tickLen, tickPaint)
+        tick(180.0, tickLen, tickPaint)
+        tick(270.0, tickLen, tickPaint)
+        val letter = Paint().apply { textSize = 14f * resources.displayMetrics.scaledDensity; color = 0xFF444444.toInt() }
+        letter.textAlign = Paint.Align.CENTER
+        fun letter(bearingDeg: Double) {
+            val rel = org.gcap.core.nav.MapTransform.normaliseBearing(bearingDeg - axis)
+            val dx = kotlin.math.sin(Math.toRadians(rel)).toFloat()
+            val dy = -kotlin.math.cos(Math.toRadians(rel)).toFloat()
+            val lx = cx + dx * (dialR * 0.85f)
+            // centred on the point vertically as well: the text baseline sits half a letter below it
+            val ly = cy + dy * (dialR * 0.85f) + letter.textSize * 0.35f
+            val name = when (bearingDeg) { 0.0 -> "N"; 90.0 -> "E"; 180.0 -> "S"; else -> "W" }
+            canvas.drawText(name, lx, ly, letter)
+        }
+        letter(0.0); letter(90.0); letter(180.0); letter(270.0)
+        if (dial.travelDeg != null && dial.travelDeg.isFinite()) {
+            drawArrow(canvas, cx, cy, dial.travelDeg, dialR * 0.5f, gpsHeadingPaint)
+        }
+        if (dial.targetDeg != null && dial.targetDeg.isFinite()) {
+            drawArrow(canvas, cx, cy, dial.targetDeg, dialR * 0.72f, gpsTargetPaint)
+        }
     }
 
     /**
@@ -1071,6 +1165,65 @@ class MapCanvasView @JvmOverloads constructor(
         textAlign = Paint.Align.RIGHT
     }
 
+    // ---- the track being recorded, drawn as it grows --------------------------------
+
+    private var liveE = DoubleArray(512)
+    private var liveN = DoubleArray(512)
+    private var liveCount = 0
+    private val liveTrackPath = Path()
+    private val liveHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; color = 0xCCFFFFFF.toInt(); strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
+    }
+    private val liveLine = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; color = 0xFFD81B60.toInt(); strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
+    }
+
+    val liveTrackCount: Int get() = liveCount
+
+    /** Replace the drawn track, for a recording that was already under way when the screen came back. */
+    fun setLiveTrack(points: List<DoubleArray>) {
+        liveCount = 0
+        for (p in points) pushLive(p[0], p[1])
+        invalidate()
+    }
+
+    /** Add one position; the new segment appears at once. */
+    fun appendLiveTrack(e: Double, n: Double) {
+        pushLive(e, n)
+        invalidate()
+    }
+
+    fun clearLiveTrack() {
+        if (liveCount == 0) return
+        liveCount = 0
+        invalidate()
+    }
+
+    private fun pushLive(e: Double, n: Double) {
+        if (liveCount == liveE.size) {
+            liveE = liveE.copyOf(liveCount * 2)
+            liveN = liveN.copyOf(liveCount * 2)
+        }
+        liveE[liveCount] = e
+        liveN[liveCount] = n
+        liveCount++
+    }
+
+    private fun drawLiveTrack(canvas: Canvas) {
+        if (liveCount < 2) return
+        val d = resources.displayMetrics.density
+        liveHalo.strokeWidth = 7f * d
+        liveLine.strokeWidth = 3.5f * d
+        liveTrackPath.rewind()
+        val p1 = FloatArray(2)
+        for (i in 0 until liveCount) {
+            worldToScreen(liveE[i], liveN[i], p1)
+            if (i == 0) liveTrackPath.moveTo(p1[0], p1[1]) else liveTrackPath.lineTo(p1[0], p1[1])
+        }
+        canvas.drawPath(liveTrackPath, liveHalo)
+        canvas.drawPath(liveTrackPath, liveLine)
+    }
+
     /** Label/value columns + north arrow (the 17 map texts of the spec sheet). */
 
     private fun drawOverlays(canvas: Canvas) {
@@ -1137,7 +1290,13 @@ class MapCanvasView @JvmOverloads constructor(
             canvas.drawText(overlayProject, w - pad, yr, rightText)
             yr += lineH
         }
-        if (showNorthArrow) {
+        // With a navigation dial on screen the north arrow and the readouts move below it, so
+        // nothing lands on top of the dial.
+        if (navDial != null) {
+            val dialR = navDialRadius(navDial!!)
+            yr = maxOf(yr, pad + dialR + 18f * d + dialR + 12f * d)
+        }
+        if (showNorthArrow && navDial == null) {
             drawNorthArrow(canvas, w - pad - 12f * d, yr + 14f * d, 11f * d)
             // Keep Go to / Bearing / Distance clear of the arrow graphic.
             yr += 34f * d + 2 * lineH
@@ -1163,7 +1322,7 @@ class MapCanvasView @JvmOverloads constructor(
     private fun drawNorthArrow(canvas: Canvas, cx: Float, cy: Float, r: Float) {
         northStroke.strokeWidth = 2f * resources.displayMetrics.density
         val save = canvas.save()
-        canvas.rotate(bearingDeg.toFloat(), cx, cy)
+        canvas.rotate((-bearingDeg).toFloat(), cx, cy)
         rightText.textAlign = Paint.Align.CENTER
         canvas.drawText("N", cx, cy - r - 6f, rightText)
         rightText.textAlign = Paint.Align.RIGHT
@@ -1175,6 +1334,87 @@ class MapCanvasView @JvmOverloads constructor(
         canvas.drawPath(northTri, northFill)
         canvas.drawLine(cx, cy + r * 0.45f, cx, cy + r * 1.5f, northStroke)
         canvas.restoreToCount(save)
+    }
+
+    // ---- two-finger zoom ----------------------------------------------------------------
+
+    /** Settings can turn two-finger zoom off; one finger then behaves exactly as before. */
+    var pinchEnabled: Boolean = true
+
+    /**
+     * The view is held on the GPS fix (Centre me pressed twice). A drag does not pan and a two-finger zoom
+     * scales about the middle of the screen, so the fix stays where it is while navigating.
+     */
+    var centreLocked: Boolean = false
+
+    /** Each step of a two-finger zoom; [settled] is true once the fingers lift and the scale has snapped to a step. */
+    var onZoom: ((settled: Boolean) -> Unit)? = null
+
+    /** Set once a second finger touches, until every finger has lifted: no tap, long press or one-finger pan from it. */
+    private var multiTouch = false
+    private var pinchDen = 0.0
+    private var pinchPanned = false
+    private var lastFx = 0f
+    private var lastFy = 0f
+
+    /** Move the centre so the ground under (fx, fy) before [change] is still under it after. Rotation is never touched. */
+    private fun keepUnder(fx: Float, fy: Float, change: () -> Unit) {
+        val before = screenToWorld(fx, fy)
+        change()
+        val after = screenToWorld(fx, fy)
+        centerE += before[0] - after[0]
+        centerN += before[1] - after[1]
+    }
+
+    private val scaleDetector = android.view.ScaleGestureDetector(
+        context,
+        object : android.view.ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScaleBegin(d: android.view.ScaleGestureDetector): Boolean {
+                if (!pinchEnabled) return false
+                pinchDen = scaleDenominator.toDouble()
+                pinchPanned = false
+                lastFx = d.focusX; lastFy = d.focusY
+                return true
+            }
+
+            override fun onScale(d: android.view.ScaleGestureDetector): Boolean {
+                if (d.scaleFactor <= 0f || !d.scaleFactor.isFinite()) return true
+                pinchDen = org.gcap.core.nav.ZoomLadder.clamp(pinchDen / d.scaleFactor)
+                val den = pinchDen.roundToInt()
+                if (centreLocked) {
+                    scaleDenominator = den
+                } else {
+                    // the two fingers moving together drag the map, as one finger does
+                    if (!pinchPanned && kotlin.math.hypot(d.focusX - lastFx, d.focusY - lastFy) > 0f) {
+                        pinchPanned = true
+                        onUserPan?.invoke()
+                    }
+                    val a = screenToWorld(lastFx, lastFy)
+                    val b = screenToWorld(d.focusX, d.focusY)
+                    centerE += a[0] - b[0]
+                    centerN += a[1] - b[1]
+                    keepUnder(d.focusX, d.focusY) { scaleDenominator = den }
+                    clampCentreToData()
+                }
+                lastFx = d.focusX; lastFy = d.focusY
+                invalidate()
+                onZoom?.invoke(false)
+                return true
+            }
+
+            override fun onScaleEnd(d: android.view.ScaleGestureDetector) {
+                val snapped = org.gcap.core.nav.ZoomLadder.nearest(pinchDen)
+                if (centreLocked) scaleDenominator = snapped
+                else keepUnder(lastFx, lastFy) { scaleDenominator = snapped }
+                invalidate()
+                onZoom?.invoke(true)
+            }
+        },
+    ).apply { isQuickScaleEnabled = false }
+
+    private fun cancelHoldTimer() {
+        longPressRunnable?.let { longPressHandler.removeCallbacks(it) }
+        longPressRunnable = null
     }
 
     private var downX = 0f
@@ -1196,8 +1436,21 @@ class MapCanvasView @JvmOverloads constructor(
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (!started) return false
+        if (pinchEnabled) scaleDetector.onTouchEvent(event)
         when (event.actionMasked) {
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                multiTouch = true
+                cancelHoldTimer()
+                return true
+            }
+            MotionEvent.ACTION_POINTER_UP -> return true
+            MotionEvent.ACTION_CANCEL -> {
+                cancelHoldTimer()
+                multiTouch = false
+                return true
+            }
             MotionEvent.ACTION_DOWN -> {
+                multiTouch = false
                 downX = event.x; downY = event.y
                 lastX = event.x; lastY = event.y
                 panning = false
@@ -1213,6 +1466,14 @@ class MapCanvasView @JvmOverloads constructor(
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
+                if (multiTouch) return true
+                // held on the fix: a drag is not allowed to move the map
+                if (centreLocked) {
+                    if (kotlin.math.hypot(event.x - downX, event.y - downY) >
+                        android.view.ViewConfiguration.get(context).scaledTouchSlop
+                    ) cancelHoldTimer()
+                    return true
+                }
                 // a drag means the user wants to look somewhere; tell the host once
                 // so it stops snapping the view back to the GPS fix
                 if (!panning &&
@@ -1241,8 +1502,14 @@ class MapCanvasView @JvmOverloads constructor(
                 return true
             }
             MotionEvent.ACTION_UP -> {
-                longPressRunnable?.let { longPressHandler.removeCallbacks(it) }
-                longPressRunnable = null
+                cancelHoldTimer()
+                if (multiTouch) {
+                    multiTouch = false
+                    if (panning) onPanEnd?.invoke()
+                    panning = false
+                    return true
+                }
+                if (panning) onPanEnd?.invoke()
                 if (!panning) {
                     val slop = android.view.ViewConfiguration.get(context).scaledTouchSlop
                     if (kotlin.math.hypot(event.x - downX, event.y - downY) <= slop) {

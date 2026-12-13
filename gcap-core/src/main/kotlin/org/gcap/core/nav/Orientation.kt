@@ -74,7 +74,7 @@ class OrientationController(
      * @param heading current course estimate, may be [HeadingState.INVALID].
      * @param waypointBearing bearing to the active waypoint, or null if none.
      * @param stillForMs how long the receiver has been effectively stationary.
-     * @param compassBearing magnetic heading, or null when no compass is available.
+     * @param compassBearing compass heading on the map grid (declination applied), or null when there is none.
      */
     fun bearingFor(
         nowMs: Long,
@@ -123,12 +123,16 @@ class OrientationController(
                     target = heading.bearingDeg; why = OrientationReason.COURSE
                 }
 
-                stillForMs >= northAfterSeconds * 1000.0 -> {
-                    target = 0.0; why = OrientationReason.NORTH
+                stillForMs >= holdSeconds * 1000.0 -> {
+                    // Standing still: below walking pace the crew is orienting rather than
+                    // travelling, and the compass reads a heading without movement, so prefer it
+                    // over going north. Without a usable compass reading the map goes north.
+                    val compassUsable = compassBearing != null && !compassBearing.isNaN()
+                    target = if (compassUsable) compassBearing!! else 0.0
+                    why = if (compassUsable) OrientationReason.COMPASS else OrientationReason.NORTH
                 }
 
-                stillForMs >= holdSeconds * 1000.0 -> {
-                    // nothing trustworthy to hold and we have no course: go north
+                stillForMs >= northAfterSeconds * 1000.0 -> {
                     target = 0.0; why = OrientationReason.NORTH
                 }
 

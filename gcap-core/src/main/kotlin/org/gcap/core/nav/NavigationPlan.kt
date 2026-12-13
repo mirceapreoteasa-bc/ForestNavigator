@@ -26,6 +26,8 @@ class NavigationPlan(
         val n: Double,
         val atMs: Long,
         val origin: Origin,
+        /** Height of the destination in metres, when its layer states one; NaN when unknown. */
+        val z: Double = Double.NaN,
     ) {
         enum class Origin {
             /** Held on the map, then Navigate. */
@@ -72,8 +74,9 @@ class NavigationPlan(
         n: Double,
         origin: Destination.Origin,
         atMs: Long = now(),
+        z: Double = Double.NaN,
     ) {
-        destination = Destination(label, e, n, atMs, origin)
+        destination = Destination(label, e, n, atMs, origin, z)
         route = emptyList()
     }
 

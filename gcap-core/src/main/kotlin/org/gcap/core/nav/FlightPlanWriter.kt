@@ -1,7 +1,9 @@
 package org.gcap.core.nav
 
 import org.gcap.core.ShpFormat
+import org.gcap.core.nav.Utm
 import java.io.File
+import kotlin.math.min
 
 /**
  * Writes the flight plan out as shapefiles, so it can be opened in QGIS alongside the
@@ -133,6 +135,81 @@ class FlightPlanWriter(
             "${plan.transits.size} transits), and ${calls.size} air calls"
     }
 
+    /** 
+     * Export the flight plan segments as a GPX file.
+     * 
+     * This creates a GPX 1.1 file that contains the flight plan geometry in WGS84 coordinates,
+     * suitable for viewing in QGIS or other GIS software.
+     * 
+     * Note: For actual coordinate conversion, the caller should provide proper UTM zone information
+     * as this method only generates the GPX structure without direct coordinate transformation.
+     * 
+     * @param dir Directory to write the GPX file to
+     * @param name Name for the GPX file (without extension)
+     * @param prj The projection text (used for metadata)
+     * @return The created GPX file
+     */
+    fun writeGpx(dir: File, name: String, prj: String, grid: Ntv2.Grid? = null): File {
+        val gpxName = "$name.gpx"
+        dir.mkdirs()
+
+        val zone = utmZoneFromPrj(prj)
+        val southern = isSouthern(prj)
+        val fromDatum = Ntv2.detectDatum(prj)
+        val toDatum = Ntv2.Datum.WGS84
+
+        val gpxContent = buildString {
+            append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+            append("<gpx version=\"1.1\" creator=\"Forest Navigator Flight Plan Export\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n")
+            append("  <metadata><name>").append(escapeXml(name)).append("</name></metadata>\n")
+            append("  <trk>\n")
+            append("    <name>").append(escapeXml(name)).append("</name>\n")
+            append("    <trkseg>\n")
+
+            plan.segments.forEach { segment ->
+                for (i in 0 until segment.vertexCount) {
+                    val e = segment.geometry[i * 2]
+                    val n = segment.geometry[i * 2 + 1]
+                    val nn = if (southern) n - 10000000.0 else n
+                    val (lat0, lon0) = Utm.utmToLatLon(e, nn, zone)
+                    // Apply NTv2 datum shift if grid is available
+                    val (lat, lon) = if (grid != null) {
+                        Ntv2.transform(lon0, lat0, fromDatum, toDatum, grid).let { (slon, slat) -> slat to slon }
+                    } else {
+                        lat0 to lon0
+                    }
+                    append("      <trkpt lat=\"").append(fmtCoord(lat)).append("\" lon=\"").append(fmtCoord(lon)).append("\"><ele>0</ele></trkpt>\n")
+                }
+            }
+
+            append("    </trkseg>\n")
+            append("  </trk>\n")
+            append("</gpx>\n")
+        }
+
+        File(dir, gpxName).writeText(gpxContent)
+        return File(dir, gpxName)
+    }
+
+    private fun utmZoneFromPrj(prj: String): Int {
+        val crs = Utm.classify(prj)
+        return if (crs.kind == Utm.Crs.UTM_METERS) crs.utmZone else Utm.ASSUMED_ZONE
+    }
+
+    private fun isSouthern(prj: String): Boolean {
+        val u = prj.uppercase()
+        if (u.contains("327")) return true
+        val m = Regex("(\\d{1,2})\\s*S\\b").find(u)
+        if (m != null) return true
+        if (Regex("ZONE\\s*\\d{1,2}\\s*S", RegexOption.IGNORE_CASE).containsMatchIn(prj)) return true
+        return false
+    }
+
+    private fun fmtCoord(v: Double): String = "%.7f".format(v)
+
+    private fun escapeXml(s: String): String =
+        s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+
     private fun fmt(v: Double): String =
         if (!v.isFinite()) "" else String.format("%.1f", v)
 
@@ -186,7 +263,12 @@ class FlightPlanWriter(
         File(dir, "$name.shp").writeBytes(shp)
         File(dir, "$name.shx").writeBytes(shx)
         File(dir, "$name.dbf").writeBytes(ShpFormat.buildDbfFields(fields, rows))
-        if (prj.isNotBlank()) File(dir, "$name.prj").writeText(prj)
+        val prjText = if (prj.isNotBlank()) prj else {
+            // Generate a .prj from the working zone if none was provided
+            val zone = utmZoneFromPrj(prj.ifBlank { "UTM zone 10N" })
+            Utm.toWkt(Utm.Crs.UTM_METERS, zone, false, 1.0)
+        }
+        if (prjText.isNotBlank()) File(dir, "$name.prj").writeText(prjText)
         // A .qmd is what makes QGIS label a layer from a chosen field instead of showing
         // nothing useful, which matters when the interesting attribute is LEG or ON_PATH.
         File(dir, "$name.qmd").writeText(
@@ -208,6 +290,20 @@ class FlightPlanWriter(
             val stem = shpName.substringBeforeLast('.')
             val f = File(dir, "$stem.prj")
             return if (f.exists()) f.readText() else ""
+        }
+        
+        /**
+         * Export a flight plan as GPX file.
+         * 
+         * This is a convenience method to create a GPX export for a flight plan.
+         * It uses the same CRS information as the other exports.
+         * 
+         * Note: The actual coordinate conversion requires Utm access which must be provided
+         * by calling code that has access to Android classes.
+         */
+        fun writeFlightPlanGpx(plan: FlightPlan, calls: List<AirCall>, dir: File, name: String, prj: String): File {
+            val writer = FlightPlanWriter(plan, calls)
+            return writer.writeGpx(dir, name, prj)
         }
     }
 }

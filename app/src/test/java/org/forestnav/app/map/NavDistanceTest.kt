@@ -1,5 +1,7 @@
 package org.forestnav.app.map
 
+import org.gcap.core.nav.Utm
+
 import org.gcap.core.nav.Geodesy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue

@@ -1,5 +1,7 @@
 package org.forestnav.app.map
 
+import org.gcap.core.nav.Utm
+
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -72,7 +74,7 @@ class UtmZoneTest {
     fun `classifyCrs wrapper still works for kind-only callers`() {
         assertEquals(Utm.Crs.UTM_METERS, Utm.classifyCrs("""PROJCS["NAD_1983_UTM_Zone_11N"]"""))
         assertEquals(Utm.Crs.WGS84_DEGREES, Utm.classifyCrs("""GEOGCS["GCS_WGS_1984"]"""))
-        assertEquals(Utm.Crs.OTHER, Utm.classifyCrs("""PROJCS["Lambert_Conformal_Conic_2SP"]"""))
+        assertEquals(Utm.Crs.LAMBERT, Utm.classifyCrs("""PROJCS["Lambert_Conformal_Conic_2SP"]"""))
     }
 
     @Test

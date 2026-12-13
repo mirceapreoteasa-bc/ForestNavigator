@@ -1,4 +1,9 @@
 package org.forestnav.app.map
+import org.gcap.core.nav.Utm
+
+import java.io.File
+import java.io.ObjectInputStream
+import java.io.ObjectOutputStream
 
 /**
  * Collects the fixes that make up a recorded track.
@@ -20,6 +25,7 @@ class TrackRecorder(
     private val minDistanceM: Double = 5.0,
     private val maxJumpM: Double = 1000.0,
     private val zone: Int = Utm.ASSUMED_ZONE,
+    private val southern: Boolean = false,
     /**
      * Wall clock, used only for the timestamps written into the GPX.
      *
@@ -28,6 +34,8 @@ class TrackRecorder(
      * produced 1970 timestamps in an otherwise correct track.
      */
     private val wallClock: () -> Long = { System.currentTimeMillis() },
+    /** Called only for fixes that were kept, so the caller can write them somewhere a kill cannot reach. */
+    private val onKept: ((e: Double, n: Double, atMs: Long, wallMs: Long) -> Unit)? = null,
 ) {
     private val kept = ArrayList<DoubleArray>()
     private var times = ArrayList<Long>()
@@ -42,6 +50,9 @@ class TrackRecorder(
 
     /** Positions kept so far, in order. */
     val points: List<DoubleArray> get() = kept.toList()
+
+    /** The newest kept position, without copying the whole list. */
+    fun lastPoint(): DoubleArray? = kept.lastOrNull()
 
     /** Fixes taken but not kept, for the summary shown when recording stops. */
     var skipped: Int = 0
@@ -89,10 +100,31 @@ class TrackRecorder(
     }
 
     private fun accept(e: Double, n: Double, atMs: Long) {
+        val wall = wallClock()
         kept.add(doubleArrayOf(e, n))
         times.add(atMs)
-        stamps.add(wallClock())
+        stamps.add(wall)
         lastFixMs = atMs
+        onKept?.invoke(e, n, atMs, wall)
+    }
+
+    /** A track must be written out in the zone it was recorded in, not whatever the map uses now. */
+    val zoneUsed: Int get() = zone
+
+    /**
+     * [nowElapsedMs] guards a phone restart: the monotonic clock starts again, so the old stamp
+     * would otherwise make every later fix look out of order and be thrown away.
+     */
+    fun restore(points: List<org.gcap.core.nav.TrackJournal.Point>, recording: Boolean, nowElapsedMs: Long) {
+        kept.clear(); times.clear(); stamps.clear()
+        skipped = 0
+        for (p in points) {
+            kept.add(doubleArrayOf(p.e, p.n))
+            times.add(p.atMs)
+            stamps.add(p.wallMs)
+        }
+        lastFixMs = if (points.isEmpty()) 0L else minOf(points.last().atMs, nowElapsedMs)
+        on = recording
     }
 
     /** Recorded length in metres. */
@@ -117,7 +149,8 @@ class TrackRecorder(
         sb.append("    <name>").append(esc(name)).append("</name>").append('\n')
         sb.append("    <trkseg>").append('\n')
         for (i in kept.indices) {
-            val (lat, lon) = Utm.utmToLatLon(kept[i][0], kept[i][1], zone)
+            val nn = if (southern) kept[i][1] - 10000000.0 else kept[i][1]
+            val (lat, lon) = Utm.utmToLatLon(kept[i][0], nn, zone)
             sb.append("      <trkpt lat=\"").append(f(lat)).append("\" lon=\"").append(f(lon))
                 .append("\"><ele>0</ele><time>")
                 .append(isoUtc(stamps[i])).append("</time></trkpt>").append('\n')
@@ -144,6 +177,99 @@ class TrackRecorder(
             val de = e - a[0]
             val dn = n - a[1]
             return Math.sqrt(de * de + dn * dn)
+        }
+
+        /**
+         * Save the track recorder data to disk
+         */
+        fun saveToDisk(recorder: TrackRecorder, path: String): Boolean {
+            return try {
+                val file = File(path)
+                val out = ObjectOutputStream(file.outputStream())
+                try {
+                    // Save the state of the recorder
+                    out.writeObject(recorder.kept)
+                    out.writeObject(recorder.times)
+                    out.writeObject(recorder.stamps)
+                    out.writeInt(recorder.skipped)
+                    out.writeLong(recorder.lastFixMs)
+                    out.writeBoolean(recorder.on)
+                    out.close()
+                    true
+                } catch (e: Exception) {
+                    out.close()
+                    false
+                }
+            } catch (e: Exception) {
+                false
+            }
+        }
+
+        /**
+         * Load track recorder data from disk
+         */
+        fun loadFromDisk(recorder: TrackRecorder, path: String): Boolean {
+            return try {
+                val file = File(path)
+                if (!file.exists()) return false
+                
+                val `in` = ObjectInputStream(file.inputStream())
+                try {
+                    // Clear existing data
+                    recorder.kept.clear()
+                    recorder.times.clear()
+                    recorder.stamps.clear()
+                    recorder.skipped = 0
+                    recorder.lastFixMs = 0L
+                    recorder.on = false
+                    
+                    // Load the state into the recorder
+                    @Suppress("UNCHECKED_CAST")
+                    val keptList = `in`.readObject() as? ArrayList<DoubleArray>
+                    if (keptList != null) {
+                        recorder.kept.addAll(keptList)
+                    }
+                    
+                    @Suppress("UNCHECKED_CAST")
+                    val timesList = `in`.readObject() as? ArrayList<Long>
+                    if (timesList != null) {
+                        recorder.times.addAll(timesList)
+                    }
+                    
+                    @Suppress("UNCHECKED_CAST")
+                    val stampsList = `in`.readObject() as? ArrayList<Long>
+                    if (stampsList != null) {
+                        recorder.stamps.addAll(stampsList)
+                    }
+                    
+                    recorder.skipped = `in`.readInt()
+                    recorder.lastFixMs = `in`.readLong()
+                    recorder.on = `in`.readBoolean()
+                    
+                    `in`.close()
+                    true
+                } catch (e: Exception) {
+                    `in`.close()
+                    false
+                }
+            } catch (e: Exception) {
+                false
+            }
+        }
+
+        /**
+         * Clean up a temporary file
+         */
+        fun cleanupTempFile(path: String): Boolean {
+            return try {
+                val file = File(path)
+                if (file.exists()) {
+                    file.delete()
+                }
+                true
+            } catch (e: Exception) {
+                false
+            }
         }
     }
 }

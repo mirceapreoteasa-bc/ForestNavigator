@@ -147,6 +147,20 @@ object ProjectScan {
     internal fun classifyCrs(prj: String?): Crs {
         val t = prj?.trim().orEmpty()
         if (t.isEmpty()) return Crs(CrsKind.NONE)
+
+        // Check EPSG codes first
+        val epsg = Utm.epsgCodeFromText(t)
+        if (epsg != null) {
+            when (epsg) {
+                4326 -> return Crs(CrsKind.GEOGRAPHIC, 0, "WGS84 (EPSG:4326)")
+                3005 -> return Crs(CrsKind.OTHER, 0, "BC Albers (EPSG:3005)")
+                3857 -> return Crs(CrsKind.OTHER, 0, "Web Mercator (EPSG:3857)")
+            }
+            Utm.zoneFromEpsg(epsg)?.let { zone ->
+                return Crs(CrsKind.UTM, zone, "UTM $zone (EPSG:$epsg)")
+            }
+        }
+
         val hasProjection = t.contains("PROJECTION[", true)
         if (!hasProjection && (t.contains("GEOGCS", true) || t.contains("WGS_1984", true))) {
             return Crs(CrsKind.GEOGRAPHIC, 0, "WGS84 degrees")
@@ -155,6 +169,8 @@ object ProjectScan {
             ?: CENTRAL_MERIDIAN.find(t)?.groupValues?.getOrNull(1)?.toDoubleOrNull()?.let { meridianToZone(it) }
         if (hasProjection && zone != null) return Crs(CrsKind.UTM, zone, "UTM $zone")
         if (t.contains("ALBERS", true)) return Crs(CrsKind.OTHER, 0, "Albers")
+        if (t.contains("LAMBERT", true)) return Crs(CrsKind.OTHER, 0, "Lambert")
+        if (t.contains("MERCATOR", true) && !t.contains("TRANSVERSEMERCATOR", true)) return Crs(CrsKind.OTHER, 0, "Web Mercator")
         if (hasProjection) return Crs(CrsKind.OTHER, 0, "projected, zone unknown")
         return Crs(CrsKind.UNKNOWN, 0, t.take(40))
     }

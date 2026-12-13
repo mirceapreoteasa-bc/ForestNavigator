@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.io.File
+import javax.xml.parsers.DocumentBuilderFactory
 import java.nio.file.Files
 
 class FlightPlanWriterTest {
@@ -139,5 +140,67 @@ class FlightPlanWriterTest {
         File(dir, "Air_Calls_YR_4.prj").writeText("PROJCS[\"x\"]")
         assertEquals("PROJCS[\"x\"]", FlightPlanWriter.prjTextOf(dir, "Air_Calls_YR_4.shp"))
         assertEquals("", FlightPlanWriter.prjTextOf(dir, "missing.shp"))
+    }
+
+    @Test
+    fun `writeFlightPlanGpx converts UTM to WGS84`() {
+        val dir = tmp()
+        val calls = listOf(
+            AirCall("001A", 500000.0, 5460000.0),
+            AirCall("001B", 500150.0, 5460000.0),
+        )
+        val plan = FlightPlan.build(calls)
+        val prj = "UTM zone 10N"
+        val file = FlightPlanWriter.writeFlightPlanGpx(plan, calls, dir, "burnaby", prj)
+        assertTrue(file.exists())
+
+        val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(file)
+        val pts = doc.getElementsByTagName("trkpt")
+        assertTrue(pts.length > 0, "no trkpt elements written")
+
+        val first = pts.item(0)
+        val lat = first.attributes.getNamedItem("lat").nodeValue.toDouble()
+        val lon = first.attributes.getNamedItem("lon").nodeValue.toDouble()
+        assertEquals(49.293, lat, 0.001, "latitude not converted from UTM")
+        assertEquals(-123.000, lon, 0.001, "longitude not converted from UTM")
+    }
+
+    @Test
+    fun `writeFlightPlanGpx handles southern hemisphere`() {
+        val dir = tmp()
+        // Sydney-ish coordinates in UTM zone 56S
+        val calls = listOf(
+            AirCall("001A", 334000.0, 6250000.0),
+            AirCall("001B", 334150.0, 6250000.0),
+        )
+        val plan = FlightPlan.build(calls)
+        val prj = "UTM zone 56S"
+        val file = FlightPlanWriter.writeFlightPlanGpx(plan, calls, dir, "sydney", prj)
+        assertTrue(file.exists())
+
+        val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(file)
+        val pts = doc.getElementsByTagName("trkpt")
+        assertTrue(pts.length > 0, "no trkpt elements written")
+
+        val first = pts.item(0)
+        val lat = first.attributes.getNamedItem("lat").nodeValue.toDouble()
+        val lon = first.attributes.getNamedItem("lon").nodeValue.toDouble()
+        // Should be roughly -33.87, 151.21
+        assertTrue(lat < 0, "latitude should be negative (southern)")
+        assertTrue(lon > 150 && lon < 152, "longitude should be ~151")
+    }
+
+    @Test
+    fun `writeFlightPlanGpx writes prj file`() {
+        val dir = tmp()
+        val calls = listOf(
+            AirCall("001A", 500000.0, 5460000.0),
+            AirCall("001B", 500150.0, 5460000.0),
+        )
+        val plan = FlightPlan.build(calls)
+        val prj = "UTM zone 10N"
+        FlightPlanWriter(plan, calls).writeLegs(dir, "plan_legs", prj)
+        assertTrue(File(dir, "plan_legs.prj").exists())
+        assertEquals(prj, File(dir, "plan_legs.prj").readText())
     }
 }

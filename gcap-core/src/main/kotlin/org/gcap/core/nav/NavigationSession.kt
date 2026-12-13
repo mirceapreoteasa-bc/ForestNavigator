@@ -41,7 +41,7 @@ data class NavState(
  * Kept free of Android types so the rules can be tested directly; the Activity only
  * translates the result into map drawing.
  */
-class NavigationSession(initialMode: NavMode = NavMode.GROUND) {
+class NavigationSession(initialMode: NavMode = NavMode.TRAIL) {
 
     var mode: NavMode = initialMode
         private set
@@ -58,16 +58,20 @@ class NavigationSession(initialMode: NavMode = NavMode.GROUND) {
         private set
 
     private fun idleMessage(): String =
-        if (mode == NavMode.AIR) "Ready. Navigate follows the Flight Path." else "Ready. Navigate starts ACCESS."
+        when (mode) {
+            NavMode.HELICOPTER -> "Ready. Navigate follows the Flight Path."
+            NavMode.ROAD -> "Ready. Navigate starts ACCESS."
+            NavMode.TRAIL -> "Ready. Navigate goes straight to the destination."
+        }
 
     /** Labels of the three network buttons in the current mode. */
     fun networkLabels(): List<String> =
         MainGrid.networkIds.mapNotNull { MainGrid.byId(it)?.label(mode) }
 
     /** The network Navigate will use right now. */
-    fun activeNetworkId(): String = chosenNetworkId ?: MainGrid.defaultNetworkId(mode)
+    fun activeNetworkId(): String? = chosenNetworkId ?: MainGrid.defaultNetworkId(mode)
 
-    fun activeNetworkLabel(): String? = MainGrid.byId(activeNetworkId())?.label(mode)
+    fun activeNetworkLabel(): String? = activeNetworkId()?.let { MainGrid.byId(it)?.label(mode) }
 
     /**
      * `Navigate`.
@@ -81,8 +85,19 @@ class NavigationSession(initialMode: NavMode = NavMode.GROUND) {
             state = state.copy(message = "Already navigating on ${state.network}.")
             return state
         }
-        val net = activeNetworkLabel() ?: "the default network"
         val goal = target ?: state.target
+        val net = activeNetworkLabel()
+        if (net == null) {
+            // on foot with no network chosen: the line is straight at the destination
+            state = NavState(
+                active = true,
+                kind = NavKind.DIRECT_LINE,
+                network = null,
+                target = goal,
+                message = if (goal == null) "Going straight to the destination." else "Going straight to $goal.",
+            )
+            return state
+        }
         state = NavState(
             active = true,
             kind = NavKind.NETWORK,
@@ -103,6 +118,8 @@ class NavigationSession(initialMode: NavMode = NavMode.GROUND) {
             state = state.copy(message = "Not navigating.")
             return state
         }
+        // On foot a network is chosen for one trip: the next Navigate starts straight again.
+        if (mode == NavMode.TRAIL) chosenNetworkId = null
         state = NavState(
             active = false,
             kind = NavKind.NETWORK,
@@ -215,9 +232,13 @@ class NavigationSession(initialMode: NavMode = NavMode.GROUND) {
             network = null,
             target = null,
             message = if (wasActive) {
-                "Navigation stopped: ${if (newMode == NavMode.AIR) "on_air" else "on_ground"} selected."
+                "Navigation stopped: ${newMode.sheetName()} selected."
             } else {
-                if (newMode == NavMode.AIR) "On air. Navigate follows the Flight Path." else "On ground. Navigate starts ACCESS."
+                when (newMode) {
+                    NavMode.HELICOPTER -> "Helicopter. Navigate follows the Flight Path."
+                    NavMode.ROAD -> "Road. Navigate starts ACCESS."
+                    NavMode.TRAIL -> "Trail. Navigate goes straight to the destination."
+                }
             },
             recentreOnGps = wasActive,
         )

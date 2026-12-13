@@ -92,7 +92,10 @@ object NetworkWriter {
     }
 
     /** The .prj text, written to match what the app's CRS classifier recognises. */
-    fun prjText(zone: Int, datum: Datum): String {
+    fun prjText(zone: Int, datum: Datum, crs: org.gcap.core.nav.Utm.Crs = org.gcap.core.nav.Utm.Crs.UTM_METERS): String {
+        if (crs != org.gcap.core.nav.Utm.Crs.UTM_METERS) {
+            return org.gcap.core.nav.Utm.toWkt(crs, zone, false, 1.0)
+        }
         val centralMeridian = zone * 6 - 183
         val geoName = if (datum == Datum.NAD83) "GCS_North_American_1983" else "GCS_WGS_1984"
         val datumName = if (datum == Datum.NAD83) "D_North_American_1983" else "D_WGS_1984"

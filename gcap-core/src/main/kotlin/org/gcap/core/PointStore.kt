@@ -133,6 +133,54 @@ object PointStore {
     fun coordAt(shp: ByteArray, index: Int): DoubleArray? =
         coords(shp).getOrNull(index)
 
+    /** Fields that may state a height, tried in this order. */
+    val ELEVATION_FIELDS = listOf("ELEVATION", "Z_meters", "Z_METERS", "ELEV", "Z")
+
+    /**
+     * Height of point record [index] in metres, or null when the layer states none.
+     *
+     * The point's own Z (a PointZ layer) comes first, then the first height field the table has. A height of exactly
+     * 0, or shapefile "no data", is treated as not stated: GIS tools write 0 for 2D data exported as 3D, and a made-up
+     * sea-level destination would read as a climb of the whole mountain.
+     */
+    fun elevationAt(shp: ByteArray?, dbf: ByteArray?, index: Int): Double? {
+        if (index < 0) return null
+        zAt(shp, index)?.let { return it }
+        if (dbf == null) return null
+        val h = ShpFormat.dbfHeader(dbf) ?: return null
+        val col = ELEVATION_FIELDS.firstNotNullOfOrNull { want ->
+            h.fields.indexOfFirst { it.name.equals(want, true) }.takeIf { it >= 0 }
+        } ?: return null
+        val row = ShpFormat.readDbfRows(dbf).getOrNull(index) ?: return null
+        return usableHeight(row.values.getOrNull(col)?.trim()?.toDoubleOrNull())
+    }
+
+    private fun usableHeight(v: Double?): Double? =
+        v?.takeIf { it.isFinite() && it > -1e38 && it != 0.0 }
+
+    /** The Z stored in point record [index] of a PointZ layer, or null for a 2D layer. */
+    fun zAt(shp: ByteArray?, index: Int): Double? {
+        if (shp == null || shp.size < 108 || index < 0) return null
+        var p = 100
+        var seen = 0
+        while (p + 8 <= shp.size) {
+            val contentLen = java.nio.ByteBuffer.wrap(shp, p + 4, 4).order(java.nio.ByteOrder.BIG_ENDIAN).int * 2
+            p += 8
+            if (contentLen < 4 || p + contentLen > shp.size) return null
+            val type = java.nio.ByteBuffer.wrap(shp, p, 4).order(java.nio.ByteOrder.LITTLE_ENDIAN).int
+            if (type != 0) {
+                if (seen == index) {
+                    if (type != ShpFormat.TYPE_POINTZ || contentLen < 28) return null
+                    val z = java.nio.ByteBuffer.wrap(shp, p + 20, 8).order(java.nio.ByteOrder.LITTLE_ENDIAN).double
+                    return usableHeight(z)
+                }
+                seen++
+            }
+            p += contentLen
+        }
+        return null
+    }
+
     /** Field name and width pairs declared by [dbf]. */
     fun existingFields(dbf: ByteArray): List<Pair<String, Int>> {
         val h = ShpFormat.dbfHeader(dbf) ?: return emptyList()

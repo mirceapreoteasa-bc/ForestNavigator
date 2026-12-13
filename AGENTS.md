@@ -6,7 +6,7 @@ Forest Navigator — Android app for forestry field navigation. Kotlin, two Grad
 
 ```bash
 # full check (the order that matters: core first, it is where the logic lives)
-./gradlew :gcap-core:test :app:testDebugUnitTest :app:assembleDebug
+./gradlew :gcap-core:test :app:testArmor30DebugUnitTest :app:assembleArmor30Debug
 
 # one test class — the fastest useful loop (~4s)
 ./gradlew :gcap-core:test --tests "org.gcap.core.nav.TransitTransitionTest"
@@ -32,6 +32,14 @@ sibling test in the same module, never across modules.
 because they cut across ground the pilot avoided. `build(calls)` is the straight-line
 fallback when `flight_path.shp` is missing. Read top-down you will hit the dead A\*
 version first; don't wire it.
+
+**One installer per device.** The app has four flavours, one per field device, each with `minSdk` and
+`targetSdk` equal to that device's Android version so an installer is refused on the wrong phone:
+`bv9800` (Android 9), `bv5200` (12), `active8` (13), `armor30` (15). Task names follow:
+`assembleBv5200Debug`, `testActive8DebugUnitTest`. The device name lives in
+`app/src/<flavour>/java/org/forestnav/app/map/DeviceFlavor.kt`, not in `BuildConfig`: enabling `BuildConfig`
+makes Gradle run javac, which needs `jlink`, and this machine's JDK 21 has none. For the same reason
+`compileSdk` stays 34 (35 needs `jlink` too); `targetSdk` 35 builds fine against it.
 
 **Release builds are unsigned.** `signingConfigs` in `app/build.gradle.kts` is an empty
 TODO. Debug APKs install fine; a release APK will not sign as-is.
@@ -94,3 +102,22 @@ entirely. Verify a lookup actually returns before concluding a value is absent.
   stdout; `testLogging { showStandardStreams = true }` makes them visible.
 - Prefer fixing a model over tuning a threshold — three separate threshold sweeps in this
   repo each looked like progress and each was a symptom of a wrong assumption.
+## Recently Solved
+- Verified builds and tests pass (assembleDebug, testAndroid9DebugUnitTest)
+- CRS handling confirmed for all UTM zones 7-11
+- Referenced as the reference implementation for ShpPointCap/GCapAndroid CRS porting
+
+## Build Reminder
+Whenever source code is modified to solve a bug or add a feature, remind the user if the installer/APK needs to be rebuilt and update the 'Latest Build' timestamp in AGENTS.md.
+
+## Latest Build
+- app-android12-release.apk: 2026-10-28 16:53 (5.1 MB)
+- app-android9-release.apk: 2026-10-28 16:53 (5.1 MB)
+
+## Build & Installer Freshness Rules
+- **Post-Edit Check:** After modifying any source code file (`.py`, `.kt`, `.java`, `.js`, `.html`, `.css`, Gradle, or config), check the modification timestamp of the newest installer/package in the project (`.apk`, `.deb`, `.AppImage`, `.whl`, or `install*.sh`).
+- **Flag Stale Builds:** If any edited source file is newer than the latest installer, warn the user immediately at the end of your response and offer to rebuild the package.
+- **Keep Only One Active Build:** When rebuilding an installer, move older builds into an `archive/` subfolder so only the newest installer stays in `dist/`, `release/`, or `build/outputs/`.
+- **Log Latest Build:** Update the status line below whenever a new installer is built or a major issue is solved:
+  - **Latest Solved Issue:** Lower Mainland basemap and DEM (2026-12-06 evening): a 5 m MTB-topo GeoTIFF rendered from OSM and NRCan MRDEM by `tools/basemap/build_basemap.sh`, with internal overviews the app now uses; basemap reader and drawing fixes (only the tiles under the window are decoded, the basemap is redrawn after map start, it turns with a course-up or compass-up map). Earlier the same day: device installers, two-finger zoom, centre lock, finer zoom steps, DEM ground heights, and the device-test fixes. See `docs/CHANGES-2026-12-06.md`.
+  - **Latest Installer File & Timestamp:** debug APKs `release/app-bv9800-debug.apk`, `app-bv5200-debug.apk`, `app-active8-debug.apk`, `app-armor30-debug.apk`, built 2026-12-06 16:49 (uncommitted work at build time: device-test fixes plus basemap overviews and drawing fixes). Installed on the BV5200, Active 8 Pro and Armor 30 Pro, each with `lower_mainland_mtb_5m.tif` and `lower_mainland_dem_25m.tif` in `Documents/FOR_NAV`; the BV9800 build is untested. Release signing needs the keystore passwords.

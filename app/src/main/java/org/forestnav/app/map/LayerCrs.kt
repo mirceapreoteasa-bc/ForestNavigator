@@ -1,4 +1,8 @@
 package org.forestnav.app.map
+import org.gcap.core.nav.Albers
+import org.gcap.core.nav.Lambert
+import org.gcap.core.nav.Mercator
+import org.gcap.core.nav.Utm
 
 /**
  * What coordinate system a layer's own `.prj` declares.
@@ -30,12 +34,32 @@ object LayerCrs {
      * use for X and Y. A projected layer, or one with no `.prj` at all, is passed through
      * unchanged so a missing declaration never silently moves data.
      */
-    fun toLayerCoords(e: Double, n: Double, zone: Int, prj: String?): DoubleArray =
-        if (!isGeographic(prj)) doubleArrayOf(e, n)
-        else {
-            val (lat, lon) = Utm.utmToLatLon(e, n, zone)
-            doubleArrayOf(lon, lat)
+    fun toLayerCoords(e: Double, n: Double, zone: Int, prj: String?): DoubleArray {
+        val scale = Utm.detectLinearScale(prj)
+        if (isGeographic(prj)) {
+            val (lat, lon) = Utm.utmToLatLon(e, n, zone, Utm.isSouthernHemisphere(prj))
+            return doubleArrayOf(lon, lat)
         }
+        val params = prj?.let { Albers.params(it) }
+        if (params != null) {
+            val (lat, lon) = Utm.utmToLatLon(e, n, zone)
+            val (ae, an) = Albers.fromWgs84(lat, lon, params)
+            return doubleArrayOf(ae / scale, an / scale)
+        }
+        val lambertParams = prj?.let { Lambert.params(it) }
+        if (lambertParams != null) {
+            val (lat, lon) = Utm.utmToLatLon(e, n, zone)
+            val (le, ln) = Lambert.fromWgs84(lat, lon, lambertParams)
+            return doubleArrayOf(le / scale, ln / scale)
+        }
+        if (prj != null && prj.uppercase().contains("MERCATOR") && !prj.uppercase().contains("TRANSVERSE") ) {
+            val (lat, lon) = Utm.utmToLatLon(e, n, zone)
+            val (me, mn) = Mercator.fromWgs84(lat, lon)
+            return doubleArrayOf(me / scale, mn / scale)
+        }
+        // UTM or unknown: apply scale
+        return doubleArrayOf(e / scale, n / scale)
+    }
 
     /** The `.prj` text of [layer] in [dir], or null when it has none. */
     fun prjOf(dir: MapFileDir, layer: String): String? {

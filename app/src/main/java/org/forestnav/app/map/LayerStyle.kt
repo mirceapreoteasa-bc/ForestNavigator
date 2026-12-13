@@ -1,4 +1,5 @@
 package org.forestnav.app.map
+import org.gcap.core.nav.Utm
 
 import org.json.JSONArray
 import org.json.JSONObject
@@ -24,6 +25,13 @@ object LayerStyle {
         val sizeDp: Float? = null,
         val labelField: String? = null,
         val labelSizeSp: Float? = null,
+        // CRS tracking fields (M3). Null means "not set — fall back to .prj sidecar".
+        val crsKind: String? = null,
+        val crsZone: Int? = null,
+        val crsSouthern: Boolean? = null,
+        val crsEpsg: Int? = null,
+        val crsPrj: String? = null,
+        val crsLinearScale: Double? = null,
     )
 
     data class Entry(val file: String, val spec: LayerSpec?)
@@ -171,6 +179,34 @@ object LayerStyle {
         return o.optString(key, "").takeIf { it.isNotBlank() && it != "null" }
     }
 
+    private fun optNum(o: JSONObject, key: String): Double? {
+        if (o.isNull(key)) return null
+        return when (val v = o.opt(key)) {
+            is Number -> v.toDouble()
+            is String -> v.toDoubleOrNull()
+            else -> null
+        }
+    }
+
+    /** Convert LayerSpec CRS fields to Utm.LayerCrs. Returns null if not set. */
+    fun toLayerCrs(spec: LayerSpec): Utm.LayerCrs? {
+        val kind = spec.crsKind?.let { k ->
+            try { Utm.Crs.valueOf(k) } catch (e: Exception) { null }
+        } ?: return null
+        return Utm.LayerCrs(kind, spec.crsZone ?: 0, spec.crsSouthern ?: false, spec.crsLinearScale ?: 1.0)
+    }
+
+    /** Convert Utm.LayerCrs to LayerSpec CRS fields. */
+    fun withCrs(spec: LayerSpec, layerCrs: Utm.LayerCrs, epsg: Int? = null, prj: String? = null): LayerSpec =
+        spec.copy(
+            crsKind = layerCrs.kind.name,
+            crsZone = if (layerCrs.kind == Utm.Crs.UTM_METERS) layerCrs.utmZone else null,
+            crsSouthern = if (layerCrs.kind == Utm.Crs.UTM_METERS) layerCrs.southern else null,
+            crsEpsg = epsg,
+            crsPrj = prj,
+            crsLinearScale = layerCrs.linearScale,
+        )
+
     fun parseProject(json: String): List<LayerSpec> {
         val out = mutableListOf<LayerSpec>()
         val arr = JSONObject(json).optJSONArray("layers") ?: return out
@@ -186,6 +222,12 @@ object LayerStyle {
                     sizeDp = optStr(o, "size")?.toFloatOrNull(),
                     labelField = optStr(o, "label"),
                     labelSizeSp = optStr(o, "labelSize")?.toFloatOrNull(),
+                    crsKind = optStr(o, "crsKind"),
+                    crsZone = optNum(o, "crsZone")?.toInt(),
+                    crsSouthern = if (o.isNull("crsSouthern")) null else o.optBoolean("crsSouthern"),
+                    crsEpsg = optNum(o, "crsEpsg")?.toInt(),
+                    crsPrj = optStr(o, "crsPrj"),
+                    crsLinearScale = optNum(o, "crsLinearScale"),
                 ),
             )
         }
@@ -226,6 +268,12 @@ object LayerStyle {
                 if (s.sizeDp != null) put("size", s.sizeDp.toDouble()) else put("size", JSONObject.NULL)
                 put("label", s.labelField ?: "")
                 if (s.labelSizeSp != null) put("labelSize", s.labelSizeSp.toDouble()) else put("labelSize", JSONObject.NULL)
+                if (s.crsKind != null) put("crsKind", s.crsKind) else put("crsKind", JSONObject.NULL)
+                if (s.crsZone != null) put("crsZone", s.crsZone) else put("crsZone", JSONObject.NULL)
+                if (s.crsSouthern != null) put("crsSouthern", s.crsSouthern) else put("crsSouthern", JSONObject.NULL)
+                if (s.crsEpsg != null) put("crsEpsg", s.crsEpsg) else put("crsEpsg", JSONObject.NULL)
+                if (s.crsPrj != null) put("crsPrj", s.crsPrj) else put("crsPrj", JSONObject.NULL)
+                if (s.crsLinearScale != null) put("crsLinearScale", s.crsLinearScale) else put("crsLinearScale", JSONObject.NULL)
             })
         }
         return arr

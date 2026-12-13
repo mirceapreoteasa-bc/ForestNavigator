@@ -1,4 +1,4 @@
-package org.forestnav.app.map
+package org.gcap.core.nav
 
 import java.util.Locale
 import kotlin.math.abs
@@ -75,12 +75,13 @@ object Utm {
      * layers whose native CRS is geographic (track.shp) and for GPX export.
      * Returns Pair(latDeg, lonDeg).
      */
-    fun utmToLatLon(easting: Double, northing: Double, zone: Int): Pair<Double, Double> {
+    fun utmToLatLon(easting: Double, northing: Double, zone: Int, southern: Boolean = false): Pair<Double, Double> {
+        val adjustedNorthing = if (southern) northing - 10000000.0 else northing
         val e2 = WGS84_F * (2 - WGS84_F)
         val e4 = e2 * e2
         val e6 = e4 * e2
         val x = easting - FALSE_E
-        val m = northing / K0
+        val m = adjustedNorthing / K0
         val mu = m / (WGS84_A * (1.0 - e2 / 4.0 - 3.0 * e4 / 64.0 - 5.0 * e6 / 256.0))
         val e1 = (1.0 - kotlin.math.sqrt(1.0 - e2)) / (1.0 + kotlin.math.sqrt(1.0 - e2))
         val phi1 = mu + (3.0 * e1 / 2.0 - 27.0 * e1 * e1 * e1 / 32.0) * kotlin.math.sin(2.0 * mu) +
@@ -105,7 +106,7 @@ object Utm {
     }
 
     /** Working CRS of a layer, from its .prj sidecar text (null = absent). */
-    enum class Crs { UTM_METERS, WGS84_DEGREES, ALBERS, OTHER }
+    enum class Crs { UTM_METERS, WGS84_DEGREES, ALBERS, LAMBERT, MERCATOR, OTHER }
 
     /**
      * A layer's CRS, plus the UTM zone when it has one.
@@ -114,7 +115,7 @@ object Utm {
      * a layer in zone 10 are both "UTM_METERS", but their eastings mean different
      * things, so treating them alike would draw one of them hundreds of kilometres out.
      */
-    data class LayerCrs(val kind: Crs, val utmZone: Int = 0)
+    data class LayerCrs(val kind: Crs, val utmZone: Int = 0, val southern: Boolean = false, val linearScale: Double = 1.0)
 
     /**
      * Classify a .prj and recover its UTM zone.
@@ -126,15 +127,27 @@ object Utm {
     fun classify(prjText: String?): LayerCrs {
         if (prjText.isNullOrBlank()) return LayerCrs(Crs.UTM_METERS, ASSUMED_ZONE)
         val t = prjText.trim()
+
+        // Detect linear scale from .prj UNIT clause
+        val linearScale = detectLinearScale(t)
+
+        // Check for EPSG codes first (e.g., "EPSG:4326", "EPSG 32610", WKT AUTHORITY["EPSG","32610"])
+        val epsg = epsgCodeFromText(t)
+        if (epsg != null) {
+            classifyEpsg(epsg)?.let { return it.copy(linearScale = linearScale) }
+        }
+
         val flat = t.uppercase().filter { it.isLetterOrDigit() }
 
-        utmZoneIn(flat)?.let { return LayerCrs(Crs.UTM_METERS, it) }
+        utmZoneIn(flat)?.let { return LayerCrs(Crs.UTM_METERS, it, isSouthernHemisphere(t), linearScale) }
 
         if (!t.contains("PROJCS") && (t.startsWith("GEOGCS") || t.contains("WGS_1984"))) {
-            return LayerCrs(Crs.WGS84_DEGREES)
+            return LayerCrs(Crs.WGS84_DEGREES, linearScale = linearScale)
         }
         // Province-wide conic (VRI): drawn by reprojecting through WGS84.
-        if (flat.contains("ALBERS")) return LayerCrs(Crs.ALBERS)
+        if (flat.contains("ALBERS")) return LayerCrs(Crs.ALBERS, linearScale = linearScale)
+        if (flat.contains("LAMBERT")) return LayerCrs(Crs.LAMBERT, linearScale = linearScale)
+        if (flat.contains("MERCATOR") && !flat.contains("TRANSVERSEMERCATOR")) return LayerCrs(Crs.MERCATOR, linearScale = linearScale)
 
         // A Transverse Mercator in metres with a usable central meridian is a UTM
         // zone even when the name does not say so.
@@ -142,21 +155,125 @@ object Utm {
             val meridian = centralMeridian(t)
             if (meridian != null) {
                 val z = utmZoneForMeridian(meridian)
-                if (z in 1..60) return LayerCrs(Crs.UTM_METERS, z)
+                if (z in 1..60) return LayerCrs(Crs.UTM_METERS, z, linearScale = linearScale)
             }
-            return LayerCrs(Crs.UTM_METERS, ASSUMED_ZONE)
+            return LayerCrs(Crs.UTM_METERS, ASSUMED_ZONE, linearScale = linearScale)
         }
-        return LayerCrs(Crs.OTHER)
+        return LayerCrs(Crs.OTHER, linearScale = linearScale)
+    }
+
+    /**
+     * The zone a .prj actually states, or null when [classify] would only be assuming one.
+     * For work where a guessed zone writes coordinates in the wrong place.
+     */
+    fun declaredZone(prjText: String?): Int? {
+        if (prjText.isNullOrBlank()) return null
+        val t = prjText.trim()
+        epsgCodeFromText(t)?.let { code ->
+            classifyEpsg(code)?.let { if (it.kind == Crs.UTM_METERS) return it.utmZone }
+        }
+        val flat = t.uppercase().filter { it.isLetterOrDigit() }
+        utmZoneIn(flat)?.let { return it }
+        if (flat.contains("TRANSVERSEMERCATOR") && flat.contains("METER")) {
+            centralMeridian(t)?.let { m ->
+                val z = utmZoneForMeridian(m)
+                if (z in 1..60) return z
+            }
+        }
+        return null
     }
 
     /** Zone assumed for a layer with no readable .prj, matching historic behaviour. */
     const val ASSUMED_ZONE = 10
 
-    /** EPSG code 326xx/327xx (north/south) to a UTM zone, or null. */
+    /**
+     * Detect southern hemisphere from .prj text.
+     * Checks: zone name contains "S" or "South", or FALSE_NORTHING = 10000000.
+     */
+    fun isSouthernHemisphere(prjText: String?): Boolean {
+        if (prjText.isNullOrBlank()) return false
+        val t = prjText.uppercase()
+        if (t.contains("SOUTH")) return true
+        if (Regex("ZONE\\s*\\d+\\s*S\\b").containsMatchIn(t)) return true
+        if (Regex("\\d+\\s*S\\b").containsMatchIn(t)) return true
+        val fnMatch = Regex("FALSE_NORTHING\"\\s*,\\s*(\\d+(?:\\.\\d+)?)", RegexOption.IGNORE_CASE).find(prjText)
+        val fn = fnMatch?.groupValues?.getOrNull(1)?.toDoubleOrNull()
+        if (fn != null && fn >= 9_000_000.0) return true
+        return false
+    }
+
+    /**
+     * Detect the linear unit scale factor from .prj WKT text.
+     * Returns the conversion factor to meters (e.g., 0.3048 for feet).
+     * Distinguishes projected UNIT from geographic UNIT["Degree", ...].
+     */
+    fun detectLinearScale(prjText: String?): Double {
+        if (prjText.isNullOrBlank()) return 1.0
+        val matches = Regex("UNIT\\s*\\[\\s*\"([^\"]+)\"\\s*,\\s*([\\d.eE+-]+)\\s*\\]", RegexOption.IGNORE_CASE).findAll(prjText).toList()
+        if (matches.isEmpty()) return 1.0
+        val lastMatch = matches.last()
+        val unitName = lastMatch.groupValues[1].trim().lowercase()
+        val factor = lastMatch.groupValues[2].toDoubleOrNull() ?: 1.0
+        if (unitName.contains("degree") || unitName.contains("radian")) return 1.0
+        return factor
+    }
+
+    /** Generate ESRI WKT .prj text for a UTM layer. */
+    fun toWkt(zone: Int, southern: Boolean, linearScale: Double = 1.0): String {
+        val falseNorthing = if (southern) 10000000.0 else 0.0
+        val unit = if (linearScale != 1.0) "\"Foot\",$linearScale" else "\"Meter\",1.0"
+        val zoneSuffix = if (southern) "S" else "N"
+        return "PROJCS[\"WGS_1984_UTM_Zone_${zone}${zoneSuffix}\",GEOGCS[\"GCS_WGS_1984\",DATUM[\"D_WGS_1984\",SPHEROID[\"WGS_1984\",6378137.0,298.257223563]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]],PROJECTION[\"Transverse_Mercator\"],PARAMETER[\"False_Easting\",500000.0],PARAMETER[\"False_Northing\",$falseNorthing],PARAMETER[\"Central_Meridian\",${zone * 6 - 183}.0],PARAMETER[\"Scale_Factor\",0.9996],PARAMETER[\"Latitude_Of_Origin\",0.0],UNIT[$unit]]"
+    }
+
+    /** Unified WKT generator for any CRS type. */
+    fun toWkt(crs: Crs, zone: Int = 0, southern: Boolean = false, linearScale: Double = 1.0, originalPrj: String? = null, lambertParams: Lambert.Params? = null): String {
+        return when (crs) {
+            Crs.UTM_METERS -> toWkt(zone, southern, linearScale)
+            Crs.WGS84_DEGREES -> "GEOGCS[\"GCS_WGS_1984\",DATUM[\"D_WGS_1984\",SPHEROID[\"WGS_1984\",6378137.0,298.257223563]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]]"
+            Crs.ALBERS -> Albers.toWkt()
+            Crs.LAMBERT -> originalPrj ?: Lambert.toWkt(lambertParams)
+            Crs.MERCATOR -> Mercator.toWkt()
+            Crs.OTHER -> originalPrj ?: ""
+        }
+    }
+
+    /** EPSG code to a UTM zone, or null. Handles WGS84 (326xx/327xx) and NAD83 (269xx). */
     fun zoneFromEpsg(epsg: Int): Int? {
         if (epsg in 32601..32660) return epsg - 32600
         if (epsg in 32701..32760) return epsg - 32700
+        if (epsg in 26901..26960) return epsg - 26900
         return null
+    }
+
+    /**
+     * Extract an EPSG code from text (e.g., "EPSG:4326" or "EPSG 32610"
+     * or WKT "AUTHORITY["EPSG","32610"]").
+     * Returns the integer code, or null if none found.
+     */
+    fun epsgCodeFromText(text: String?): Int? {
+        if (text.isNullOrBlank()) return null
+        var m = Regex("EPSG\\s*[: ]?\\s*(\\d{4,5})", RegexOption.IGNORE_CASE).find(text)
+        if (m != null) return m.groupValues[1].toIntOrNull()
+        m = Regex("EPSG\\s*[\",]+\\s*(\\d{4,5})", RegexOption.IGNORE_CASE).find(text)
+        if (m != null) return m.groupValues[1].toIntOrNull()
+        return null
+    }
+
+    /**
+     * Classify a CRS from an EPSG code.
+     * Returns LayerCrs with appropriate kind and zone, or null if unrecognized.
+     */
+    fun classifyEpsg(epsg: Int): LayerCrs? {
+        return when (epsg) {
+            4326 -> LayerCrs(Crs.WGS84_DEGREES)
+            3005 -> LayerCrs(Crs.ALBERS)
+            3857 -> LayerCrs(Crs.MERCATOR)  // Web Mercator / Pseudo Mercator
+            else -> zoneFromEpsg(epsg)?.let { zone ->
+                val southern = epsg in 32701..32760
+                LayerCrs(Crs.UTM_METERS, zone, southern)
+            }
+        }
     }
 
     private val ZONE_N = Regex("(?:UTM_?ZONE|UTM|ZONE)(\\d{1,2})N?")
@@ -193,6 +310,9 @@ object Utm {
  * radians internally — mirroring Utm conventions.
  */
 object Albers {
+
+    /** Generate ESRI WKT .prj text for BC Albers. */
+    fun toWkt(): String = "PROJCS[\"NAD_1983_BC_Environment_Albers\",GEOGCS[\"GCS_North_American_1983\",DATUM[\"D_North_American_1983\",SPHEROID[\"GRS_1980\",6378137.0,298.257222101]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]],PROJECTION[\"Albers\"],PARAMETER[\"False_Easting\",1000000.0],PARAMETER[\"False_Northing\",0.0],PARAMETER[\"Central_Meridian\",-126.0],PARAMETER[\"Standard_Parallel_1\",50.0],PARAMETER[\"Standard_Parallel_2\",58.5],PARAMETER[\"Latitude_Of_Origin\",45.0],UNIT[\"Meter\",1.0]]"
 
     data class Params(
         val lat0Deg: Double,

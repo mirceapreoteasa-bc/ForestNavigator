@@ -4,6 +4,10 @@ import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
+import org.gcap.core.BytesCache
+import org.gcap.core.StreamRead
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Semaphore
 
 /**
  * Byte-level access to a shapefile folder (the app's `<dataFolder>/GPS_MAP/`
@@ -30,6 +34,10 @@ interface MapFileDir {
      * Leaving that file in place would make the cut look effective while it is not.
      */
     fun deleteFile(name: String): Boolean
+
+    /** For data read once and kept elsewhere (a datum grid, a network), so it is not held twice. */
+    fun dropCached(name: String)
+
     /** Drop cached listing + bytes (Close_MAP frees tens of MB on small phones). */
     /** Last-modified time in ms, 0 when the platform does not report one. */
     fun lastModified(name: String): Long
@@ -56,19 +64,26 @@ class SafMapDir(private val context: Context, val treeUri: Uri) : MapFileDir {
      * Documents) is used as-is; otherwise there is no layer folder yet and
      * [createFile] makes `GPS_MAP` on the first save.
      */
-    private var layerFolder: DocumentFile? = null
-    private var layerResolved = false
+    @Volatile private var layerFolder: DocumentFile? = null
+    @Volatile private var layerResolved = false
     /** Cached listing of [layerFolder] — DocumentFile.findFile() is a full
      *  directory query per call, so every readFile/overwrite would re-list. */
-    private var folderChildren: Map<String, DocumentFile>? = null
+    @Volatile private var folderChildren: Map<String, DocumentFile>? = null
     /**
-     * Raw file bytes by name. Viewport reloads re-read every layer; on slow
-     * storage that is minutes per pan/zoom. Cleared for a file on write, and
-     * wholesale on folder switch (new instance). External mid-session copies
-     * need a map restart to appear.
+     * Raw file bytes by name, capped at 64 MB and safe for the loader threads. Viewport
+     * reloads re-read every layer; on slow storage that is minutes per pan/zoom. Cleared
+     * for a file on write, and wholesale on folder switch (new instance). External
+     * mid-session copies need a map restart to appear.
      */
-    private val bytesCache = mutableMapOf<String, ByteArray>()
+    private val bytesCache = BytesCache()
 
+    /** One reader per file: a second thread wanting the same file waits and then finds it cached. */
+    private val loadLocks = ConcurrentHashMap<String, Any>()
+
+    /** Big files are read one at a time so three loader threads cannot each hold one in memory. */
+    private val largeReadGate = Semaphore(1)
+
+    @Synchronized
     fun mapFolder(): DocumentFile? {
         if (layerResolved) return layerFolder
         layerResolved = true
@@ -126,11 +141,67 @@ class SafMapDir(private val context: Context, val treeUri: Uri) : MapFileDir {
         (folderChildren ?: refreshChildren()).keys.sorted()
     } catch (e: Exception) { emptyList() }
 
-    override fun readFile(name: String): ByteArray? = try {
-        bytesCache[name] ?: child(name)?.let { f ->
-            resolver.openInputStream(f.uri)?.use { it.readBytes() }
-        }?.also { bytesCache[name] = it }
-    } catch (e: Exception) { null }
+    override fun readFile(name: String): ByteArray? {
+        bytesCache.get(name)?.let { return it }
+        val lock = loadLocks.computeIfAbsent(name.lowercase()) { Any() }
+        synchronized(lock) {
+            bytesCache.get(name)?.let { return it }
+            return try {
+                val f = child(name) ?: return null
+                val size = sizeOf(name) ?: -1L
+                val big = size >= LARGE_READ_BYTES
+                if (big) largeReadGate.acquireUninterruptibly()
+                try {
+                    val bytes = readWithRetry(f, size)
+                    if (bytes != null) bytesCache.put(name, bytes)
+                    bytes
+                } finally {
+                    if (big) largeReadGate.release()
+                }
+            } catch (e: Exception) { null }
+        }
+    }
+
+    /** A read that runs out of memory is tried once more after the cache is emptied: it may be the cache that is in the way. */
+    private fun readWithRetry(f: DocumentFile, size: Long): ByteArray? {
+        fun once(): ByteArray? = resolver.openInputStream(f.uri)?.use { StreamRead.readAll(it, size) }
+        return try {
+            once()
+        } catch (e: OutOfMemoryError) {
+            bytesCache.clear()
+            once()
+        }
+    }
+
+    /**
+     * A sub-folder of the layer folder to write an export into, created when absent. Null when it
+     * cannot be made. Each file is checked by size after it is written: a provider can say yes and
+     * still leave nothing, or something shorter, behind.
+     */
+    fun subFolder(name: String): org.gcap.core.nav.FlightPlanExport.Target? {
+        val parent = mapFolder() ?: return null
+        val dest = try {
+            parent.findFile(name)?.takeIf { it.isDirectory } ?: parent.createDirectory(name)
+        } catch (e: Exception) { null } ?: return null
+        return object : org.gcap.core.nav.FlightPlanExport.Target {
+            override fun write(name: String, bytes: ByteArray): Boolean = try {
+                val f = dest.findFile(name) ?: dest.createFile("application/octet-stream", name)
+                if (f == null) false
+                else resolver.openOutputStream(f.uri, "wt")?.use { it.write(bytes); true } ?: false
+            } catch (e: Exception) { false }
+
+            override fun sizeOf(name: String): Long? = try {
+                dest.findFile(name)?.let { f ->
+                    runCatching { resolver.openFileDescriptor(f.uri, "r")?.use { it.statSize } }.getOrNull()
+                        ?: f.length()
+                }
+            } catch (e: Exception) { null }
+        }
+    }
+
+    override fun dropCached(name: String) {
+        bytesCache.remove(name)
+    }
 
     /**
      * A seekable stream over one file, for reading a small window of a large one.
@@ -220,23 +291,38 @@ class SafMapDir(private val context: Context, val treeUri: Uri) : MapFileDir {
     }
 }
 
-class FileMapDir(private val dir: java.io.File) : MapFileDir {
+class FileMapDir(
+    private val dir: java.io.File,
+    cacheBudgetBytes: Long = BytesCache.DEFAULT_BUDGET_BYTES,
+) : MapFileDir {
     override fun lastModified(name: String): Long =
         java.io.File(dir, name).lastModified()
 
-    private val bytesCache = mutableMapOf<String, ByteArray>()
+    private val bytesCache = BytesCache(cacheBudgetBytes)
 
     override fun clearCaches() {
         bytesCache.clear()
     }
 
+    override fun dropCached(name: String) {
+        bytesCache.remove(name)
+    }
+
     override fun listFiles(): List<String> =
         dir.listFiles()?.map { it.name }?.sorted().orEmpty()
 
-    override fun readFile(name: String): ByteArray? =
-        bytesCache[name]
-            ?: java.io.File(dir, name).takeIf { it.exists() }?.readBytes()
-                ?.also { bytesCache[name] = it }
+    override fun readFile(name: String): ByteArray? {
+        bytesCache.get(name)?.let { return it }
+        val f = java.io.File(dir, name).takeIf { it.exists() } ?: return null
+        val bytes = try {
+            f.readBytes()
+        } catch (e: OutOfMemoryError) {
+            bytesCache.clear()
+            f.readBytes()
+        }
+        bytesCache.put(name, bytes)
+        return bytes
+    }
 
     override fun readHeader(name: String, maxBytes: Int): ByteArray? =
         java.io.File(dir, name).takeIf { it.exists() }?.inputStream()?.use { input ->
@@ -261,5 +347,10 @@ class FileMapDir(private val dir: java.io.File) : MapFileDir {
 
     override fun childExists(name: String): Boolean = java.io.File(dir, name).exists()
 
-    override fun deleteFile(name: String): Boolean = java.io.File(dir, name).delete()
+    override fun deleteFile(name: String): Boolean {
+        bytesCache.remove(name)
+        return java.io.File(dir, name).delete()
+    }
 }
+
+private const val LARGE_READ_BYTES = 8L * 1024 * 1024

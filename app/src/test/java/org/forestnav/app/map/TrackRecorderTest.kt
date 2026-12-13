@@ -1,9 +1,11 @@
 package org.forestnav.app.map
 
+import org.gcap.core.nav.Utm
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class TrackRecorderTest {
 
@@ -239,5 +241,70 @@ class GpxTimestampTest {
         r.start()
         r.addFix(500_000.0, 4_500_000.0, 99L)
         assertFalse(String(r.gpx("t")).contains("1970"))
+    }
+
+    @Test
+    fun testSaveAndLoadFromDisk() {
+        // Fixes ten seconds apart and about 7 m apart: each one is kept at intervalSec = 10.
+        val recorder = TrackRecorder(intervalSec = 10, minDistanceM = 5.0, maxJumpM = 1000.0)
+        recorder.start()
+        recorder.addFix(647890.0, 5678900.0, 0)
+        recorder.addFix(647895.0, 5678905.0, 10_000)
+        recorder.addFix(647900.0, 5678910.0, 20_000)
+
+        val tempFilePath = "/tmp/test_track.txt"
+        val saveResult = TrackRecorder.saveToDisk(recorder, tempFilePath)
+        assertTrue("Track should be saved successfully", saveResult)
+
+        val newRecorder = TrackRecorder(intervalSec = 10, minDistanceM = 5.0, maxJumpM = 1000.0)
+        val loadResult = TrackRecorder.loadFromDisk(newRecorder, tempFilePath)
+        assertTrue("Track should be loaded successfully", loadResult)
+
+        assertEquals("Should have loaded 3 points", 3, newRecorder.count)
+
+        TrackRecorder.cleanupTempFile(tempFilePath)
+    }
+
+    @Test
+    fun testSaveAndLoadWithEmptyTrack() {
+        val recorder = TrackRecorder()
+        recorder.start()
+
+        val tempFilePath = "/tmp/empty_track.txt"
+        val saveResult = TrackRecorder.saveToDisk(recorder, tempFilePath)
+        assertTrue("Empty track should be saved successfully", saveResult)
+
+        val newRecorder = TrackRecorder()
+        val loadResult = TrackRecorder.loadFromDisk(newRecorder, tempFilePath)
+        assertTrue("Empty track should be loaded successfully", loadResult)
+
+        assertEquals("Should have loaded 0 points", 0, newRecorder.count)
+
+        TrackRecorder.cleanupTempFile(tempFilePath)
+    }
+
+    @Test
+    fun testSaveAndLoadWithInvalidFile() {
+        val recorder = TrackRecorder()
+        recorder.start()
+
+        val tempFilePath = "/tmp/nonexistent_track.txt"
+        val loadResult = TrackRecorder.loadFromDisk(recorder, tempFilePath)
+        assertFalse("Should not be able to load from non-existent file", loadResult)
+    }
+
+    @Test
+    fun testCleanupTempFile() {
+        val tempFilePath = "/tmp/nonexistent_file.txt"
+        val result = TrackRecorder.cleanupTempFile(tempFilePath)
+        assertTrue("Cleanup should succeed for non-existent file", result)
+
+        val tempFile = File("/tmp/test_cleanup.txt")
+        tempFile.writeText("test content")
+        assertTrue("Test file should exist", tempFile.exists())
+
+        val cleanupResult = TrackRecorder.cleanupTempFile(tempFile.absolutePath)
+        assertFalse("Test file should be deleted after cleanup", tempFile.exists())
+        assertTrue("Cleanup should succeed for existing file", cleanupResult)
     }
 }

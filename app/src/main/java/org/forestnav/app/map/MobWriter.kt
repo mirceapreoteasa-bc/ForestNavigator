@@ -1,4 +1,5 @@
 package org.forestnav.app.map
+import org.gcap.core.nav.Utm
 
 import org.gcap.core.PointStore
 

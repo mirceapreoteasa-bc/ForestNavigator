@@ -9,11 +9,11 @@ import org.junit.jupiter.api.Test
 class MainGridTest {
 
     @Test
-    fun `the sheet's twenty-four commands occupy six rows of four`() {
+    fun `the sheet's commands occupy five rows of four, its row 2 folded into row 1`() {
         val sheet = MainGrid.buttons.filter { !it.cell.startsWith("E") }
-        assertEquals(24, sheet.size, "the ODS main page has 24 commands")
-        assertEquals(6, sheet.size / MainGrid.COLUMNS)
-        for (row in 1..6) {
+        assertEquals(20, sheet.size)
+        assertTrue(sheet.none { it.cell.endsWith("2") }, "row 2 shares row 1's cells")
+        for (row in listOf(1, 3, 4, 5, 6)) {
             val cells = sheet.filter { it.cell.endsWith(row.toString()) }
             assertEquals(4, cells.size, "row $row should hold four buttons")
         }
@@ -33,19 +33,19 @@ class MainGridTest {
     }
 
     @Test
-    fun `on_ground is the default layout`() {
-        val labels = MainGrid.labels(NavMode.GROUND)
+    fun `the road layout is the full ground layout`() {
+        val labels = MainGrid.labels(NavMode.ROAD)
         assertEquals("ROAD", labels[MainGrid.buttons.indexOfFirst { it.cell == "C4" }])
         assertEquals("TRAIL", labels[MainGrid.buttons.indexOfFirst { it.cell == "C5" }])
         assertTrue(
-            MainGrid.labels(NavMode.GROUND).none { it == "Flight Path" || it == "FLIGHT PLAN" },
+            MainGrid.labels(NavMode.ROAD).none { it == "Flight Path" || it == "FLIGHT PLAN" },
         )
     }
 
     @Test
-    fun `on_air changes exactly the two network buttons`() {
-        val ground = MainGrid.buttons.map { it.label(NavMode.GROUND) }
-        val air = MainGrid.buttons.map { it.label(NavMode.AIR) }
+    fun `the helicopter changes exactly the two network buttons`() {
+        val ground = MainGrid.buttons.map { it.label(NavMode.ROAD) }
+        val air = MainGrid.buttons.map { it.label(NavMode.HELICOPTER) }
         val changed = MainGrid.buttons.filter { it.changesWithMode }
         assertEquals(2, changed.size, "only C4 and C5 change with the mode")
         assertEquals(listOf("C4", "C5"), changed.map { it.cell })
@@ -61,18 +61,19 @@ class MainGridTest {
 
     @Test
     fun `the labels read as specified in the air`() {
-        assertEquals("Flight Path", MainGrid.byCell("C4")?.label(NavMode.AIR))
-        assertEquals("FLIGHT PLAN", MainGrid.byCell("C5")?.label(NavMode.AIR))
-        assertEquals("ACCESS", MainGrid.byCell("B5")?.label(NavMode.AIR), "ACCESS keeps its name")
-        assertEquals("Navigate", MainGrid.byCell("B3")?.label(NavMode.AIR))
+        assertEquals("Flight Path", MainGrid.byCell("C4")?.label(NavMode.HELICOPTER))
+        assertEquals("FLIGHT PLAN", MainGrid.byCell("C5")?.label(NavMode.HELICOPTER))
+        assertEquals("ACCESS", MainGrid.byCell("B5")?.label(NavMode.HELICOPTER), "ACCESS keeps its name")
+        assertEquals("Navigate", MainGrid.byCell("B3")?.label(NavMode.HELICOPTER))
     }
 
     @Test
-    fun `navigate defaults to access on the ground and the flight path in the air`() {
-        assertEquals("net_b5", MainGrid.defaultNetworkId(NavMode.GROUND))
-        assertEquals("net_c4", MainGrid.defaultNetworkId(NavMode.AIR))
-        assertEquals("ACCESS", MainGrid.byId(MainGrid.defaultNetworkId(NavMode.GROUND))?.label(NavMode.GROUND))
-        assertEquals("Flight Path", MainGrid.byId(MainGrid.defaultNetworkId(NavMode.AIR))?.label(NavMode.AIR))
+    fun `navigate defaults to access by road, straight on foot, and the flight path in the helicopter`() {
+        assertEquals("net_b5", MainGrid.defaultNetworkId(NavMode.ROAD))
+        assertEquals("net_c4", MainGrid.defaultNetworkId(NavMode.HELICOPTER))
+        assertEquals("ACCESS", MainGrid.byId(MainGrid.defaultNetworkId(NavMode.ROAD)!!)?.label(NavMode.ROAD))
+        assertEquals("Flight Path", MainGrid.byId(MainGrid.defaultNetworkId(NavMode.HELICOPTER)!!)?.label(NavMode.HELICOPTER))
+        assertNull(MainGrid.defaultNetworkId(NavMode.TRAIL), "on foot Navigate goes straight unless a network is chosen")
     }
 
     @Test
@@ -89,17 +90,28 @@ class MainGridTest {
 
     @Test
     fun `labels line up with buttons`() {
-        for (m in listOf(NavMode.GROUND, NavMode.AIR)) {
+        for (m in listOf(NavMode.ROAD, NavMode.HELICOPTER)) {
             assertEquals(MainGrid.buttons.size, MainGrid.labels(m).size)
         }
     }
 
     @Test
     fun `row count fits the buttons`() {
-        // The 24 sheet commands fill six full rows of four. Map up, Auto zoom and Network
-        // moved to Settings, so the main page is exactly the sheet's grid again.
-        assertEquals(24, MainGrid.buttons.size)
-        assertEquals(6, MainGrid.rowCount)
+        assertEquals(20, MainGrid.buttons.size)
+        assertEquals(5, MainGrid.rowCount)
+    }
+
+    @Test
+    fun `each start shares its cell with its stop, showing only the one that can be used`() {
+        val map = MainGrid.byId("start_map")!!
+        assertEquals("Start map", map.label(NavMode.TRAIL, on = false))
+        assertEquals("Close map", map.label(NavMode.TRAIL, on = true))
+        assertEquals("Stop track\nrecording", MainGrid.byId("record_track")!!.label(NavMode.ROAD, on = true))
+        assertEquals("Stop edit", MainGrid.byId("start_edit")!!.label(NavMode.HELICOPTER, on = true))
+        assertEquals("Settings", MainGrid.byId("settings")!!.label(NavMode.TRAIL, on = true))
+        for (gone in listOf("close_map", "layer_settings", "stop_track", "stop_edit")) {
+            assertNull(MainGrid.byId(gone), "$gone no longer has a cell of its own")
+        }
     }
 }
 
@@ -107,7 +119,7 @@ class NavigationSessionTest {
 
     @Test
     fun `navigate starts on access by default`() {
-        val s = NavigationSession()
+        val s = NavigationSession(NavMode.ROAD)
         val st = s.start()
         assertTrue(st.active)
         assertEquals("ACCESS", st.network)
@@ -116,14 +128,14 @@ class NavigationSessionTest {
 
     @Test
     fun `navigate in the air starts on the route`() {
-        val s = NavigationSession(NavMode.AIR)
+        val s = NavigationSession(NavMode.HELICOPTER)
         val st = s.start()
         assertEquals("Flight Path", st.network)
     }
 
     @Test
     fun `stopping asks for the map to go back to the gps position`() {
-        val s = NavigationSession()
+        val s = NavigationSession(NavMode.ROAD)
         s.start()
         val st = s.stop()
         assertFalse(st.active)
@@ -134,7 +146,7 @@ class NavigationSessionTest {
 
     @Test
     fun `direct line only applies while navigating`() {
-        val s = NavigationSession()
+        val s = NavigationSession(NavMode.ROAD)
         assertEquals("Start navigating first.", s.directLine().message)
         assertFalse(s.directLine().kind == NavKind.DIRECT_LINE)
 
@@ -146,7 +158,7 @@ class NavigationSessionTest {
 
     @Test
     fun `the network buttons choose the network before and during navigation`() {
-        val s = NavigationSession()
+        val s = NavigationSession(NavMode.ROAD)
         // chosen first, remembered
         assertTrue(s.chooseNetwork("net_c4").message.contains("ROAD"))
         assertEquals("ROAD", s.start().network)
@@ -159,20 +171,20 @@ class NavigationSessionTest {
 
     @Test
     fun `in the air the network buttons read as flight path and flight plan`() {
-        val s = NavigationSession(NavMode.AIR)
+        val s = NavigationSession(NavMode.HELICOPTER)
         assertEquals(listOf("Flight Path", "ACCESS", "FLIGHT PLAN"), s.networkLabels())
         assertEquals("Flight Path", s.chooseNetwork("net_c4").network ?: s.activeNetworkLabel())
     }
 
     @Test
     fun `a non-network button is refused`() {
-        val s = NavigationSession()
+        val s = NavigationSession(NavMode.ROAD)
         assertEquals("That is not a network button.", s.chooseNetwork("navigate").message)
     }
 
     @Test
     fun `starting twice keeps the crew's place`() {
-        val s = NavigationSession()
+        val s = NavigationSession(NavMode.ROAD)
         s.start()
         val st = s.chooseNetwork("net_c4")
         val again = s.start()
@@ -183,12 +195,12 @@ class NavigationSessionTest {
 
     @Test
     fun `stopping when idle says so`() {
-        assertEquals("Not navigating.", NavigationSession().stop().message)
+        assertEquals("Not navigating.", NavigationSession(NavMode.ROAD).stop().message)
     }
 
     @Test
     fun `a waypoint can be chosen before starting`() {
-        val s = NavigationSession()
+        val s = NavigationSession(NavMode.ROAD)
         val st = s.setTarget("Ground_7")
         assertEquals("Ground_7", st.target)
         assertFalse(st.active)
@@ -198,7 +210,7 @@ class NavigationSessionTest {
 
     @Test
     fun `advancing past the last call says so`() {
-        val s = NavigationSession(NavMode.AIR)
+        val s = NavigationSession(NavMode.HELICOPTER)
         s.start()
         assertEquals("Next: 102A.", s.advanceTo("102A").message)
         val last = s.advanceTo(null)
@@ -208,12 +220,12 @@ class NavigationSessionTest {
 
     @Test
     fun `changing mode stops navigation rather than carrying it over`() {
-        val s = NavigationSession()
+        val s = NavigationSession(NavMode.ROAD)
         s.start("Ground_3")
-        val st = s.setMode(NavMode.AIR)
+        val st = s.setMode(NavMode.HELICOPTER)
         assertFalse(st.active, "a route is not a road network")
         assertTrue(st.recentreOnGps)
-        assertTrue(st.message.contains("on_air"))
+        assertTrue(st.message.contains("helicopter"))
 
         // and the new mode's default applies from scratch
         assertEquals("Flight Path", s.start().network)
@@ -221,23 +233,23 @@ class NavigationSessionTest {
 
     @Test
     fun `setting the same mode changes nothing`() {
-        val s = NavigationSession()
+        val s = NavigationSession(NavMode.ROAD)
         s.start()
-        val st = s.setMode(NavMode.GROUND)
+        val st = s.setMode(NavMode.ROAD)
         assertTrue(st.active, "re-selecting the same mode must not stop navigation")
     }
 
     @Test
     fun `switching mode resets a network chosen under the old one`() {
-        val s = NavigationSession()
+        val s = NavigationSession(NavMode.ROAD)
         s.chooseNetwork("net_c4")
-        s.setMode(NavMode.AIR)
+        s.setMode(NavMode.HELICOPTER)
         assertEquals("Flight Path", s.activeNetworkLabel(), "ROAD does not exist in the air")
     }
 
     @Test
     fun `following the network again leaves the direct line`() {
-        val s = NavigationSession()
+        val s = NavigationSession(NavMode.ROAD)
         s.start()
         s.directLine()
         val st = s.followNetwork()
@@ -247,7 +259,7 @@ class NavigationSessionTest {
 
     @Test
     fun `the messages say what happened`() {
-        val s = NavigationSession()
+        val s = NavigationSession(NavMode.ROAD)
         s.start("Ground_1")
         assertTrue(s.state.message.contains("ACCESS"))
         assertTrue(s.state.message.contains("Ground_1"))
@@ -255,13 +267,15 @@ class NavigationSessionTest {
 
     @Test
     fun `modes are named as the settings sheet writes them`() {
-        assertEquals("on_ground", NavMode.GROUND.sheetName())
-        assertEquals("on_air", NavMode.AIR.sheetName())
+        assertEquals("trail", NavMode.TRAIL.sheetName())
+        assertEquals("road", NavMode.ROAD.sheetName())
+        assertEquals("helicopter", NavMode.HELICOPTER.sheetName())
     }
 
     @Test
-    fun `toggling mode flips between the two`() {
-        assertEquals(NavMode.AIR, NavMode.GROUND.toggled())
-        assertEquals(NavMode.GROUND, NavMode.AIR.toggled())
+    fun `next steps through the three modes and comes back round`() {
+        assertEquals(NavMode.ROAD, NavMode.TRAIL.next())
+        assertEquals(NavMode.HELICOPTER, NavMode.ROAD.next())
+        assertEquals(NavMode.TRAIL, NavMode.HELICOPTER.next())
     }
 }

@@ -6,9 +6,14 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import kotlin.math.abs
+import org.gcap.core.nav.CompassMath
 
 /**
- * Magnetic heading from the device compass, for "Map up: compass".
+ * Heading from the device compass, for "Map up: compass", as a bearing on the UTM map grid.
+ *
+ * The sensor measures from magnetic north. Once [setLocation] has been given a fix, the magnetic declination and
+ * the grid convergence are applied ([CompassMath]), so the result agrees with GPS course and with the map; before
+ * the first fix it is plain magnetic. The screen's rotation is allowed for, so landscape reads the same as portrait.
  *
  * Course over ground needs movement: standing still, a phone reports no heading at
  * all, so a crew checking the map before setting off has nothing to orient by. The
@@ -22,7 +27,11 @@ import kotlin.math.abs
  * Readings are held briefly rather than passed straight through: a handheld compass
  * swings as a person walks, and an unfiltered map spins with every arm movement.
  */
-class CompassHeading(context: Context) : SensorEventListener {
+class CompassHeading(
+    context: Context,
+    /** The display's current `Surface.ROTATION_*`; the sensors report against the phone's natural portrait axes. */
+    private val displayRotation: () -> Int = { android.view.Surface.ROTATION_0 },
+) : SensorEventListener {
 
     private val sm = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
     private val rotation = sm?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
@@ -30,6 +39,29 @@ class CompassHeading(context: Context) : SensorEventListener {
     private val accelerometer = sm?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
 
     private val rotationMatrix = FloatArray(9)
+    private val remapped = FloatArray(9)
+
+    @Volatile private var declinationDeg = 0.0
+    @Volatile private var convergenceDeg = 0.0
+    @Volatile private var lastDeclinationAtMs = 0L
+
+    /** True once a fix has supplied the declination, so the heading is from true (grid) north. */
+    @Volatile var corrected: Boolean = false
+        private set
+
+    /**
+     * Where the phone is, so the reading can be turned from magnetic north to the map's grid north. The declination
+     * changes only over kilometres and years, so it is worked out again at most once a minute.
+     */
+    fun setLocation(latDeg: Double, lonDeg: Double, altM: Double, zone: Int, nowMs: Long = System.currentTimeMillis()) {
+        convergenceDeg = CompassMath.gridConvergenceDeg(latDeg, lonDeg, zone)
+        if (corrected && nowMs - lastDeclinationAtMs < 60_000L) return
+        declinationDeg = android.hardware.GeomagneticField(
+            latDeg.toFloat(), lonDeg.toFloat(), altM.toFloat(), nowMs,
+        ).declination.toDouble()
+        lastDeclinationAtMs = nowMs
+        corrected = true
+    }
     private val inclinationMatrix = FloatArray(9)
     private val orientationAngles = FloatArray(3)
     private val gravity = FloatArray(3)
@@ -83,11 +115,8 @@ class CompassHeading(context: Context) : SensorEventListener {
                     return
                 }
                 SensorManager.getRotationMatrixFromVector(rotationMatrix, v)
-                SensorManager.getOrientation(rotationMatrix, orientationAngles)
-                // getOrientation reports azimuth anticlockwise from north; the map uses
-                // clockwise degrees, so negate it back.
-                val deg = Math.toDegrees(orientationAngles[0].toDouble())
-                publish(-deg, event.timestamp / 1_000_000L)
+                SensorManager.getOrientation(screenAxes(rotationMatrix), orientationAngles)
+                publish(toGrid(orientationAngles[0]), event.timestamp / 1_000_000L)
             }
 
             Sensor.TYPE_MAGNETIC_FIELD -> {
@@ -114,9 +143,24 @@ class CompassHeading(context: Context) : SensorEventListener {
     private fun maybeCombine() {
         if (!haveGravity || !haveGeomagnetic) return
         if (!SensorManager.getRotationMatrix(inclinationMatrix, null, gravity, geomagnetic)) return
-        val values = SensorManager.getOrientation(inclinationMatrix, orientationAngles)
-        val deg = Math.toDegrees(values[0].toDouble())
-        publish(-deg, System.currentTimeMillis())
+        val values = SensorManager.getOrientation(screenAxes(inclinationMatrix), orientationAngles)
+        publish(toGrid(values[0]), System.currentTimeMillis())
+    }
+
+    /** The rotation matrix with its axes turned to match the screen, so the top of the screen is "ahead". */
+    private fun screenAxes(m: FloatArray): FloatArray {
+        val (x, y) = when (displayRotation()) {
+            android.view.Surface.ROTATION_90 -> SensorManager.AXIS_Y to SensorManager.AXIS_MINUS_X
+            android.view.Surface.ROTATION_180 -> SensorManager.AXIS_MINUS_X to SensorManager.AXIS_MINUS_Y
+            android.view.Surface.ROTATION_270 -> SensorManager.AXIS_MINUS_Y to SensorManager.AXIS_X
+            else -> return m
+        }
+        return if (SensorManager.remapCoordinateSystem(m, x, y, remapped)) remapped else m
+    }
+
+    private fun toGrid(azimuthRad: Float): Double {
+        val magnetic = CompassMath.azimuthToBearing(azimuthRad.toDouble())
+        return if (corrected) CompassMath.magneticToGrid(magnetic, declinationDeg, convergenceDeg) else magnetic
     }
 
     /**

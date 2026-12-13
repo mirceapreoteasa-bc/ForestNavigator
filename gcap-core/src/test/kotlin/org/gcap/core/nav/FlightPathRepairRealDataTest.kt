@@ -8,7 +8,7 @@ import java.io.File
 
 class FlightPathRepairRealDataTest {
 
-    private val dir = File(System.getenv("FORNAV_DATA") ?: (System.getProperty("user.home") + "/ForestNavigator/FOR_NAV"))
+    private val dir = File(System.getenv("FORNAV_DATA") ?: File(System.getProperty("user.home"), "ForestNavigator/FOR_NAV").path)
 
     private fun lines(): List<DoubleArray> {
         val h = ShpFormat.shpHeader(File(dir, "flight_path.shp").readBytes())!!

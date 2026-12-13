@@ -66,7 +66,23 @@ class GeoTiff internal constructor(
     val georeferenced: Boolean,
     private val jpeg: JpegDecoder? = null,
     private val jpegTables: ByteArray? = null,
+    val epsgCode: Int? = null,
 ) {
+
+    /**
+     * This level placed under [base]: an overview IFD carries no GeoTIFF tags of its own, it covers the same ground
+     * as the full image with fewer, larger pixels.
+     */
+    internal fun placedUnder(base: GeoTiff): GeoTiff {
+        val sx = base.pixelScaleX * base.width / width
+        val sy = base.pixelScaleY * base.height / height
+        val west = base.originE - base.pixelScaleX / 2.0
+        val north = base.originN + base.pixelScaleY / 2.0
+        return GeoTiff(
+            source, width, height, samplesPerPixel, compression, blockOffsets, blockByteCounts, blockRows, blockCols,
+            tiled, sx, sy, west + sx / 2.0, north - sy / 2.0, base.georeferenced, jpeg, jpegTables, base.epsgCode,
+        )
+    }
 
     /** True when the compression scheme is one this reader can decode. */
     val decodable: Boolean
@@ -100,6 +116,70 @@ class GeoTiff internal constructor(
         return doubleArrayOf(minOf(west, east), minOf(south, north), maxOf(west, east), maxOf(south, north))
     }
 
+    /** Convert pixel (col, row) to CRS (easting, northing) coordinates. */
+    fun pixelToCrs(col: Int, row: Int): Pair<Double, Double> {
+        val x = originE + col * pixelScaleX
+        val y = originN - row * pixelScaleY
+        return x to y
+    }
+
+    /** Convert CRS (easting, northing) to pixel (col, row) coordinates. */
+    fun crsToPixel(x: Double, y: Double): Pair<Int, Int> {
+        val col = ((x - originE) / pixelScaleX).toInt()
+        val row = ((originN - y) / pixelScaleY).toInt()
+        return col to row
+    }
+
+    /** Compute the pixel window (minCol, minRow, maxCol, maxRow) for a given CRS bounding box. */
+    fun viewportPixels(minX: Double, minY: Double, maxX: Double, maxY: Double): IntArray {
+        val (c0, r0) = crsToPixel(minX, maxY)  // top-left
+        val (c1, r1) = crsToPixel(maxX, minY)   // bottom-right
+        val minCol = c0.coerceIn(0, (width - 1).coerceAtLeast(0))
+        val minRow = r0.coerceIn(0, (height - 1).coerceAtLeast(0))
+        val maxCol = c1.coerceIn(0, (width - 1).coerceAtLeast(0))
+        val maxRow = r1.coerceIn(0, (height - 1).coerceAtLeast(0))
+        return intArrayOf(
+            minOf(minCol, maxCol), minOf(minRow, maxRow),
+            maxOf(minCol, maxCol), maxOf(minRow, maxRow),
+        )
+    }
+
+    /**
+     * Decode a window of the image. Returns raw pixel bytes (uncompressed or decoded).
+     * Only decodes blocks intersecting the requested window.
+     */
+    @Synchronized
+    fun decodeWindow(minCol: Int, minRow: Int, maxCol: Int, maxRow: Int): ByteArray? {
+        if (!georeferenced) return null
+        val w = (maxCol - minCol + 1).coerceAtLeast(1)
+        val h = (maxRow - minRow + 1).coerceAtLeast(1)
+        val spp = samplesPerPixel
+        val result = IntArray(w * h * spp)
+        var hasData = false
+
+        val sy0 = minRow.coerceIn(0, height - 1)
+        val sy1 = maxRow.coerceIn(0, height - 1)
+        val sx0 = minCol.coerceIn(0, width - 1)
+        val sx1 = maxCol.coerceIn(0, width - 1)
+
+        for (sy in sy0..sy1) {
+            val row = row(sy, 1, sx0, sx1) ?: continue
+            hasData = true
+            for (sx in sx0..sx1) {
+                val srcIdx = sx * spp
+                val dstIdx = ((sy - minRow) * w + (sx - minCol)) * spp
+                if (srcIdx + spp <= row.size && dstIdx + spp <= result.size) {
+                    for (k in 0 until spp) result[dstIdx + k] = row[srcIdx + k]
+                }
+            }
+        }
+        if (!hasData) return null
+        // Convert IntArray to ByteArray (assuming 8-bit per sample)
+        val bytes = ByteArray(w * h * spp)
+        for (i in result.indices) bytes[i] = result[i].toByte()
+        return bytes
+    }
+
     private val blocksAcross: Int =
         if (tiled) (width + blockCols - 1) / blockCols else 1
 
@@ -108,8 +188,10 @@ class GeoTiff internal constructor(
      * across it. One slot would re-read each tile once per row; this holds a tile-row.
      */
     private val blockCache = object : LinkedHashMap<Int, IntArray>(8, 0.75f, true) {
+        // A tiled window at the level picked for the screen spans up to about seven tiles; with eight slots the
+        // next row's tiles pushed out the ones about to be needed again.
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, IntArray>?): Boolean =
-            size > BLOCK_CACHE_ENTRIES
+            size > if (tiled) TILE_CACHE_ENTRIES else BLOCK_CACHE_ENTRIES
     }
 
     private fun cachedBlock(key: Int): IntArray? = blockCache[key]
@@ -199,8 +281,11 @@ class GeoTiff internal constructor(
             else -> 0
         }
         if (got <= 0) return null
-        blockCache[key] = out
-        return out
+        // A tile that decoded to less than a full tile was written clipped to the image; it is kept at that size so
+        // row() can tell it from a padded one, which is what the TIFF spec and GDAL write.
+        val kept = if (tiled && compression != 7 && got < out.size) out.copyOf(got) else out
+        blockCache[key] = kept
+        return kept
     }
 
     /**
@@ -247,7 +332,15 @@ class GeoTiff internal constructor(
     }
 
     /** One source row as interleaved samples, copied out of the block holding it. */
-    private fun row(y: Int, sample: Int = 1): IntArray? {
+    /** Reused for every tiled row: a 40,000-pixel row is half a megabyte, and a screen asks for hundreds. */
+    private var rowBuf = IntArray(0)
+
+    /**
+     * Source row [y], filled from column [x0] to [x1] and indexed by absolute column. For a tiled raster only the tiles
+     * under those columns are decoded: stitching the whole row decoded every tile across the image for each row of a
+     * 1 km window, which on the 5 m Lower Mainland basemap was 0.7 GB read and two minutes per screen.
+     */
+    private fun row(y: Int, sample: Int = 1, x0: Int = 0, x1: Int = width - 1): IntArray? {
         if (y < 0 || y >= height) return null
         if (sample > 1 && !tiled && compression == 7) return reducedRow(y, sample)
         val data: IntArray
@@ -258,18 +351,21 @@ class GeoTiff internal constructor(
             // edges are partial, so the row is stitched rather than assumed whole.
             val ty = y / blockRows
             val by = y - ty * blockRows
-            val out = IntArray(width * samplesPerPixel)
-            var x = 0
-            var tx = 0
-            while (x < width) {
+            if (rowBuf.size != width * samplesPerPixel) rowBuf = IntArray(width * samplesPerPixel)
+            val out = rowBuf
+            var tx = x0.coerceIn(0, width - 1) / blockCols
+            var x = tx * blockCols
+            val end = x1.coerceIn(0, width - 1)
+            while (x <= end) {
                 val tileX = tx * blockCols
                 val cols = minOf(blockCols, width - tileX).coerceAtLeast(0)
                 if (cols > 0) {
                     val tile = block(ty * blocksAcross + tx, sample) ?: return null
-                    // A tile at the right edge is clipped: it holds only the columns that
-                    // exist, so its row stride is that width and not TileWidth. Assuming
-                    // the full stride shifts every row after the first.
-                    val src = (by * cols) * samplesPerPixel
+                    // The TIFF spec pads an edge tile to the full TileWidth, and GDAL does; some writers clip it to
+                    // the columns that exist. The wrong stride shifts every row after the first, so it comes from
+                    // how much the tile decoded to.
+                    val stride = if (tile.size >= blockCols * blockRows * samplesPerPixel) blockCols else cols
+                    val src = (by * stride) * samplesPerPixel
                     if (src + cols * samplesPerPixel > tile.size) return null
                     System.arraycopy(tile, src, out, x * samplesPerPixel, cols * samplesPerPixel)
                 }
@@ -312,6 +408,7 @@ class GeoTiff internal constructor(
         return (0xFF shl 24) or (r[o] shl 16) or (r[o + 1] shl 8) or r[o + 2]
     }
 
+    @Synchronized
     fun decodeWindow(world: DoubleArray, dstW: Int, dstH: Int, dst: IntArray): Boolean {
         if (dstW <= 0 || dstH <= 0 || dst.size < dstW * dstH) return false
         val b = worldBounds() ?: return false
@@ -340,7 +437,7 @@ class GeoTiff internal constructor(
             val sample = largestPowerOfTwoAtMost(minOf(perDstX, perDstY).toInt(), 8)
             for (dy in 0 until dstH) {
                 val sy = (sy0 + ((dy + 0.5) * perDstY).toInt()).coerceIn(sy0, sy1)
-                val r = row(sy, sample)
+                val r = row(sy, sample, sx0, sx1)
                 val base = dy * dstW
                 for (dx in 0 until dstW) {
                     val sx = (sx0 + ((dx + 0.5) * perDstX).toInt()).coerceIn(sx0, sx1)
@@ -357,7 +454,7 @@ class GeoTiff internal constructor(
             val yTo = (sy0 + ((dy + 1) * perDstY).toInt()).coerceAtMost(sy1 + 1).coerceAtLeast(yFrom + 1)
             for (sy in yFrom until yTo) {
                 // row(sy) is one row on its own, so there is no window-relative offset
-                val r = row(sy) ?: continue
+                val r = row(sy, 1, sx0, sx1) ?: continue
                 for (dx in 0 until dstW) {
                     val xFrom = sx0 + (dx * perDstX).toInt()
                     val xTo = (sx0 + ((dx + 1) * perDstX).toInt())
@@ -422,11 +519,12 @@ class GeoTiff internal constructor(
     companion object {
         /** Blocks kept in memory; a tile-row of 256-pixel tiles needs a handful. */
         private const val BLOCK_CACHE_ENTRIES = 8
+        private const val TILE_CACHE_ENTRIES = 20
         /** Windows spanning more source rows than this are sampled, not averaged. */
         private const val AVERAGING_MAX_SOURCE_ROWS = 512
 
         /** Parse the header and first IFD, or null when this is not a TIFF. */
-        fun open(source: ByteSource, jpeg: JpegDecoder? = null): GeoTiff? {
+        fun open(source: ByteSource, jpeg: JpegDecoder? = null, ifdOffset: Int = 0): GeoTiff? {
             val head = source.read(0, 8)
             if (head.size < 8) return null
             val le = when {
@@ -436,16 +534,16 @@ class GeoTiff internal constructor(
             }
             val magic = u16(head, 2, le)
             if (magic != 42 && magic != 0x4F52 && magic != 0x5352) return null
-            val ifd = u32(head, 4, le).toInt()
-            if (ifd <= 0 || ifd >= source.size()) return null
+            val resolvedIfd = if (ifdOffset > 0) ifdOffset else u32(head, 4, le).toInt()
+            if (resolvedIfd <= 0 || resolvedIfd >= source.size()) return null
             // Read exactly the IFD: a speculative over-read leaves the stream sitting
             // past the start of the image data, and every later strip read would then
             // have to reopen it - which on a SAF document costs more than the decode.
-            val countBuf = source.read(ifd.toLong(), 2)
+            val countBuf = source.read(resolvedIfd.toLong(), 2)
             if (countBuf.size < 2) return null
             val count = u16(countBuf, 0, le)
             if (count <= 0 || count > 4096) return null
-            val buf = source.read(ifd.toLong(), 2 + 12 * count + 4)
+            val buf = source.read(resolvedIfd.toLong(), 2 + 12 * count + 4)
             if (buf.size < 2 + 12 * count) return null
             val entry = HashMap<Int, Int>()
 
@@ -538,10 +636,32 @@ class GeoTiff internal constructor(
             val counts = LongArray(n)
             val offTag = if (isTiled) 324 else 273
             val cntTag = if (isTiled) 325 else 279
-            for (i in 0 until n) {
-                offsets[i] = tagLong(offTag, i) ?: 0
-                counts[i] = tagLong(cntTag, i) ?: 0
+            // Each array is read once. Reading it again for every entry cost a read of the whole table per block,
+            // which for a tiled raster of the Lower Mainland at 5 m (16,000 tiles) was about 2 GB before the first pixel.
+            fun tagLongs(tag: Int): LongArray {
+                val out = LongArray(n)
+                val o = offsetOf(tag)
+                if (o < 0) return out
+                val type = u16(buf, o + 2, le)
+                val m = minOf(n, u32(buf, o + 4, le).toInt())
+                val size = typeSize(type) * m
+                val data = if (size <= 4) {
+                    buf.copyOfRange(o + 8, minOf(o + 8 + size, buf.size))
+                } else {
+                    val at = u32(buf, o + 8, le)
+                    if (at < 0 || at + size > source.size()) return out
+                    source.read(at, size)
+                }
+                for (i in 0 until m) out[i] = when (type) {
+                    3 -> u16(data, i * 2, le).toLong()
+                    4 -> u32(data, i * 4, le)
+                    16 -> u64(data, i * 8, le)
+                    else -> 0L
+                }
+                return out
             }
+            tagLongs(offTag).copyInto(offsets)
+            tagLongs(cntTag).copyInto(counts)
             val rps = if (isTiled) tileH!! else (tagLong(278, 0)?.toInt() ?: h).coerceAtLeast(1)
             val bCols = if (isTiled) tileW!! else w
 
@@ -558,10 +678,32 @@ class GeoTiff internal constructor(
                 geo = sx > 0.0 && sy > 0.0 && oe.isFinite() && on.isFinite()
             }
 
+            // Parse GeoKeyDirectoryTag (34735) for EPSG code
+            var epsgCode: Int? = null
+            val geoKeyBytes = tagBytes(34735)
+            if (geoKeyBytes != null && geoKeyBytes.size >= 8) {
+                val numKeys = u16(geoKeyBytes, 6, le)
+                var pos = 8
+                for (k in 0 until numKeys) {
+                    if (pos + 8 > geoKeyBytes.size) break
+                    val keyId = u16(geoKeyBytes, pos, le)
+                    val tiffTagLocation = u16(geoKeyBytes, pos + 2, le)
+                    val count = u16(geoKeyBytes, pos + 4, le)
+                    val valueOffset = u16(geoKeyBytes, pos + 6, le)
+                    if (keyId == 3072 && tiffTagLocation == 0 && valueOffset != 0) {
+                        epsgCode = valueOffset
+                    } else if (keyId == 2048 && tiffTagLocation == 0 && valueOffset != 0 && epsgCode == null) {
+                        epsgCode = valueOffset
+                    }
+                    pos += 8
+                }
+            }
+
             return GeoTiff(
                 source, w, h, samples, comp, offsets, counts, rps, bCols,
                 isTiled, sx, sy, oe, on, geo,
                 jpeg, if (comp == 7) tagBytes(347) else null,
+                epsgCode,
             )
         }
 
@@ -588,6 +730,14 @@ class GeoTiff internal constructor(
             return v
         }
 
+        private fun u64(b: ByteArray, o: Int, le: Boolean): Long {
+            if (o + 7 >= b.size) return 0
+            var v = 0L
+            if (le) for (i in 7 downTo 0) v = (v shl 8) or (b[o + i].toLong() and 0xFF)
+            else for (i in 0 until 8) v = (v shl 8) or (b[o + i].toLong() and 0xFF)
+            return v
+        }
+
         private fun f32(b: ByteArray, o: Int, le: Boolean): Float {
             if (o + 3 >= b.size) return 0f
             return Float.fromBits(u32(b, o, le).toInt())
@@ -597,7 +747,7 @@ class GeoTiff internal constructor(
             if (o + 7 >= b.size) return 0.0
             var v = 0L
             if (le) for (i in 7 downTo 0) v = (v shl 8) or (b[o + i].toLong() and 0xFF)
-            else for (i in 0 until 7) v = (v shl 8) or (b[o + i].toLong() and 0xFF)
+            else for (i in 0 until 8) v = (v shl 8) or (b[o + i].toLong() and 0xFF)
             return Double.fromBits(v)
         }
     }

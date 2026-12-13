@@ -94,9 +94,29 @@ object ScaleLayerPolicy {
      */
     val RASTER_EXTENSIONS = setOf("tif", "tiff", "vrt", "img", "jp2", "ecw", "sid")
 
+    /** World file extensions that pair with an image to provide georeferencing. */
+    val WORLD_FILE_EXTENSIONS = setOf("tfw", "jgw", "pgw", "wld", "bpw")
+
     /** True when [file] is a raster the app cannot display. */
     fun isUnsupportedRaster(file: String): Boolean =
         file.substringAfterLast('.', "").lowercase() in RASTER_EXTENSIONS
+
+    /** True when [file] is a world file (.tfw, .jgw, etc.). */
+    fun isWorldFile(file: String): Boolean =
+        file.substringAfterLast('.', "").lowercase() in WORLD_FILE_EXTENSIONS
+
+    /** Given an image file name, return the expected world file name. */
+    fun worldFileFor(imageName: String): String? {
+        val stem = imageName.substringBeforeLast('.')
+        val ext = imageName.substringAfterLast('.').lowercase()
+        val wfExt = when (ext) {
+            "tif", "tiff" -> "tfw"
+            "jpg", "jpeg" -> "jgw"
+            "png" -> "pgw"
+            else -> "wld"
+        }
+        return "$stem.$wfExt"
+    }
 
     /** The raster files in [present] the app cannot display, in words fit for the user. */
     fun rastersPresent(present: Collection<String>): List<String> =

@@ -9,5 +9,12 @@
       reads better in daylight, so it is used everywhere rather than being a setting
       nobody remembers to change.
     -->
-    <style name="Theme.ForestPointCollector" parent="Theme.Material3.Light" />
+    <style name="Theme.ForestPointCollector" parent="Theme.Material3.Light">
+        <!-- Title bar at 80% of the standard 56 dp height. -->
+        <item name="actionBarSize">45dp</item>
+        <!-- App name: yellow letters on blue background (matching ShpPointCap). -->
+        <item name="colorPrimary">#FF10314F</item>
+        <item name="titleTextColor">#FFFFD54F</item>
+        <item name="android:titleTextColor">#FFFFD54F</item>
+    </style>
 </resources>

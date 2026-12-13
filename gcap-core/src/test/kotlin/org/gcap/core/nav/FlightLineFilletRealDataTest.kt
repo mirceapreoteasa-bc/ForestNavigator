@@ -11,7 +11,7 @@ import java.io.File
  */
 class FlightLineFilletRealDataTest {
 
-    private val dir = File(System.getenv("FORNAV_DATA") ?: (System.getProperty("user.home") + "/ForestNavigator/FOR_NAV"))
+    private val dir = File(System.getenv("FORNAV_DATA") ?: File(System.getProperty("user.home"), "ForestNavigator/FOR_NAV").path)
 
     /**
      * These tests measure the real flight survey, which needs Air_Calls_YR_4. A folder

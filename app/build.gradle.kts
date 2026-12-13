@@ -10,33 +10,61 @@ android {
     defaultConfig {
         applicationId = "org.forestnav.app"
         minSdk = 26
-        targetSdk = 34
+        targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
+        // plays touch gestures from a computer (two-finger zoom, drags): app/src/androidTest/.../GestureDriver.kt
+        testInstrumentationRunner = "org.forestnav.app.GestureDriver"
     }
 
+    // Release signing is optional. Set these in ~/.gradle/gradle.properties (never commit them):
+    //   FORESTNAV_KEYSTORE=/path/to/forest-nav-release.keystore
+    //   FORESTNAV_KEY_ALIAS=forestnav
+    //   FORESTNAV_STORE_PASSWORD=...
+    //   FORESTNAV_KEY_PASSWORD=...
     signingConfigs {
-        // TODO(nav): create forest-nav-release.keystore once the first build is
-        // good enough to keep upgrading. Kept unsigned-for-now so the project
-        // builds on any machine; swap in a signing config before distributing.
+        if (project.hasProperty("FORESTNAV_KEYSTORE")) {
+            create("release") {
+                storeFile = file(project.property("FORESTNAV_KEYSTORE") as String)
+                storePassword = project.property("FORESTNAV_STORE_PASSWORD") as String
+                keyAlias = project.property("FORESTNAV_KEY_ALIAS") as String
+                keyPassword = project.property("FORESTNAV_KEY_PASSWORD") as String
+            }
+        }
     }
 
-    // one source tree, two installers: Android 9 (API 28) and Android 12 (API 31)
-    flavorDimensions += "sdk"
+    // One installer per field device, each built for that device's own Android version. minSdk is the device's
+    // version, so an installer cannot be put on the wrong phone by mistake: Android refuses it.
+    // The name and model each one is for live in src/<flavour>/java/.../DeviceFlavor.kt (Kotlin: BuildConfig is Java,
+    // and this JDK has no jlink to compile it).
+    flavorDimensions += "device"
     productFlavors {
-        create("android9") {
-            dimension = "sdk"
+        create("bv9800") {
+            dimension = "device"
+            minSdk = 28
             targetSdk = 28
         }
-        create("android12") {
-            dimension = "sdk"
+        create("bv5200") {
+            dimension = "device"
+            minSdk = 31
             targetSdk = 31
+        }
+        create("active8") {
+            dimension = "device"
+            minSdk = 33
+            targetSdk = 33
+        }
+        create("armor30") {
+            dimension = "device"
+            minSdk = 35
+            targetSdk = 35
         }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            if (project.hasProperty("FORESTNAV_KEYSTORE")) signingConfig = signingConfigs.getByName("release")
         }
     }
 

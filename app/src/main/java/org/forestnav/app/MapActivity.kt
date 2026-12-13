@@ -4,14 +4,23 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.location.Location
+import kotlin.math.roundToInt
 import android.location.LocationListener
 import android.location.LocationManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import java.io.File
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.DocumentsContract
 import android.view.ViewGroup
+import org.forestnav.app.map.TrackRecordingService
+import org.forestnav.app.map.NetworkBuilds
+import org.forestnav.app.map.SafeWork
+import org.forestnav.app.map.NetworkCandidates
+import org.forestnav.app.map.TrackSession
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -23,8 +32,10 @@ import androidx.appcompat.app.AppCompatActivity
 import org.forestnav.app.map.LayerStyle
 import org.forestnav.app.map.MapCanvasView
 import org.forestnav.app.map.SafMapDir
-import org.forestnav.app.map.Albers
-import org.forestnav.app.map.Utm
+import org.gcap.core.nav.Albers
+import org.gcap.core.nav.Lambert
+import org.gcap.core.nav.Mercator
+import org.gcap.core.nav.Utm
 import org.gcap.core.ShpFormat
 import org.gcap.core.nav.Geodesy
 import org.gcap.core.nav.NetworkBuilder
@@ -43,6 +54,13 @@ import org.gcap.core.nav.OrientationMode
 import org.gcap.core.nav.OrientationReason
 import org.gcap.core.nav.AirCall
 import org.gcap.core.nav.FlightPlan
+import org.gcap.core.nav.FlightPlanWriter
+import org.gcap.core.nav.PlanBuild
+import org.gcap.core.nav.FlightPlanExport
+import org.gcap.core.nav.FlightPlanBuilder
+import org.gcap.core.nav.AirCallsTable
+import org.gcap.core.nav.BearingAdjust
+import org.gcap.core.nav.ElevationChange
 import org.gcap.core.nav.FlightPlanSession
 import org.gcap.core.nav.PlanLeg
 import org.gcap.core.nav.PlanPhase
@@ -79,6 +97,18 @@ import java.util.concurrent.Executors
  */
 class MapActivity : AppCompatActivity() {
 
+    /** The text scale the installer was built with for its device; see [org.forestnav.app.map.DeviceProfile]. */
+    override fun attachBaseContext(base: android.content.Context) {
+        val scale = org.forestnav.app.map.DeviceProfile.current.fontScale
+        if (scale != null) {
+            val config = android.content.res.Configuration(base.resources.configuration)
+            config.fontScale = scale
+            super.attachBaseContext(base.createConfigurationContext(config))
+        } else {
+            super.attachBaseContext(base)
+        }
+    }
+
     private lateinit var app: NavigatorApp
     private var mapDir: SafMapDir? = null
 
@@ -87,11 +117,17 @@ class MapActivity : AppCompatActivity() {
     private lateinit var mapView: MapCanvasView
 
     private var mapStarted = false
+        set(v) { val changed = field != v; field = v; if (changed) refreshCommands() }
     private var mapLoading = false
     private var loadSeq = 0L
-    private var initialLoadSeq = -1L
-    private var initialLoadTotal = 0
-    private var initialLoadDone = 0
+
+    /** When the layers last had to be read, and how far the screen may move before they must be again. */
+    private val viewportPolicy = org.gcap.core.nav.ViewportLoadPolicy()
+
+    /** True only while the map is on screen; heavy drawing and reading wait for it. */
+    @Volatile private var screenActive = false
+
+    private var lastOverlayAtMs = 0L
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val shapeLoader = Executors.newFixedThreadPool(3)
@@ -126,8 +162,8 @@ class MapActivity : AppCompatActivity() {
             if (!mapStarted) {
                 Toast.makeText(this, "Folder set", Toast.LENGTH_SHORT).show()
                 startMap()
-            } else if (trackRecorder != null || editSession != null) {
-                android.app.AlertDialog.Builder(this)
+            } else if (TrackSession.state != TrackSession.State.IDLE || editSession != null) {
+                StyledBuilder(this)
                     .setTitle("Folder set")
                     .setMessage("Stop recording or editing first. The map will use the new folder once you do.")
                     .setPositiveButton("OK", null)
@@ -140,7 +176,7 @@ class MapActivity : AppCompatActivity() {
         if (ok.isFailure) {
             android.util.Log.e("ForestNav", "folder pick failed", ok.exceptionOrNull())
             mapDir = null
-            android.app.AlertDialog.Builder(this)
+            StyledBuilder(this)
                 .setTitle("That folder could not be opened")
                 .setMessage(
                     "Android would not let the app read that folder.\n\n" +
@@ -170,10 +206,18 @@ class MapActivity : AppCompatActivity() {
 
         // Auto zoom is off unless the user asked for it, and the answer is remembered.
         autoZoom = app.autoZoomEnabled()
+        // each installer is made for one device; say so when it is on another, as Android 9 and 12 builds were mixed up
+        org.forestnav.app.map.DeviceProfile.current.let { d ->
+            if (d.isOtherDevice(Build.MODEL)) {
+                Toast.makeText(this, "This installer is for the ${d.label}, not this ${Build.MODEL}.", Toast.LENGTH_LONG).show()
+            }
+        }
 
         // Navigation_mode is a setting, so it is remembered rather than reset each launch.
         val stored = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_NAV_MODE, null)
-        navMode = runCatching { NavMode.valueOf(stored ?: "") }.getOrDefault(NavMode.GROUND)
+        // Older versions saved "GROUND" or "AIR"; those still read, as trail and helicopter.
+        navMode = NavMode.parse(stored)
+        nav.setMode(navMode)
         // Map up is a preference too, and should survive a restart like the rest.
         val storedUp = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_MAP_UP, null)
         orientation.mode = runCatching {
@@ -185,8 +229,21 @@ class MapActivity : AppCompatActivity() {
             .getFloat(PREF_PROJECT_LIMIT, org.gcap.core.nav.NetworkGraph.PROJECT_LIMIT_M.toFloat())
             .toDouble()
 
+        // Edge-to-edge: let content extend under system bars (Android 15+).
+        androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)
+        // From Android 15 the status bar takes no colour and the light page shows through it; its white icons
+        // vanished there. Dark icons only then: below 15 the bar is still the dark title colour.
+        if (Build.VERSION.SDK_INT >= 35 && applicationInfo.targetSdkVersion >= 35) {
+            androidx.core.view.WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = true
+        }
         val root = LinearLayout(this).apply { setPadding(4, 4, 4, 4) }
         rootLayout = root
+        // Consume WindowInsets so content isn't hidden under status/navigation bars or cutout.
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            val sys = insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemBars() or androidx.core.view.WindowInsetsCompat.Type.displayCutout())
+            v.setPadding(sys.left + 4, sys.top + 4, sys.right + 4, sys.bottom + 4)
+            insets
+        }
 
         // forest_navigator_ODS.ods lays the main page out as four buttons across and
         // six rows down; a single horizontal row cannot hold 24 commands legibly.
@@ -194,9 +251,7 @@ class MapActivity : AppCompatActivity() {
             columnCount = MainGrid.COLUMNS
             rowCount = MainGrid.rowCount
         }
-        for ((i, cmd) in commands.withIndex()) {
-            bar.addView(commandButton(cmd), gridParams(i))
-        }
+        mainGridButtons().forEachIndexed { i, b -> bar.addView(b, gridParams(i)) }
 
         mapView = MapCanvasView(this)
         mapView.showP1P2P3 = true
@@ -204,15 +259,40 @@ class MapActivity : AppCompatActivity() {
             // panning to look around means the user is navigating by hand now
             if (follow) { follow = false; relayout() }
         }
-        mapView.onPan = { loadViewport(false); updateOverlays() }
+        mapView.onPan = {
+            loadViewport(false)
+            // a drag delivers an event every few milliseconds; the readouts only need to keep up with the eye
+            val now = android.os.SystemClock.uptimeMillis()
+            if (now - lastOverlayAtMs >= 100) { lastOverlayAtMs = now; updateOverlays() }
+        }
+        mapView.onPanEnd = { updateOverlays() }
+        mapView.pinchEnabled = pinchChosen()
+        mapView.centreLocked = centreLocked
+        mapView.onZoom = { settled ->
+            val now = android.os.SystemClock.uptimeMillis()
+            if (settled) {
+                loadViewport(false)
+                updateOverlays()
+            } else if (now - lastPinchLoadAtMs >= 250) {
+                // a pinch delivers an event every few milliseconds; shapes and readouts only need to keep up with the eye
+                lastPinchLoadAtMs = now
+                loadViewport(false)
+                updateOverlays()
+            }
+        }
         mapView.onMapTap = { e, n -> onMapTap(e, n) }
         mapView.onLongPress = { e, n -> onMapLongPress(e, n) }
-        mapView.overlayProject = "Forest Navigator"
+        mapView.overlayProject = ""
 
         leftPanel = bar
 
         relayout()
         setContentView(root)
+        // App name: yellow letters on blue background (matching ShpPointCap).
+        supportActionBar?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(0xFF10314F.toInt()))
+        supportActionBar?.title = android.text.SpannableString(getString(R.string.app_name)).apply {
+            setSpan(android.text.style.ForegroundColorSpan(0xFFFFD54F.toInt()), 0, length, android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
 
         initMapDir()
         ensureLocation()
@@ -223,6 +303,59 @@ class MapActivity : AppCompatActivity() {
     private var rootLayout: LinearLayout? = null
     private var leftPanel: android.widget.GridLayout? = null
     private var follow = true
+        set(v) {
+            field = v
+            // a lock on the fix means nothing once the map stops following it
+            if (!v && centreLocked) centreLocked = false
+        }
+
+    /** Centre me pressed twice: the map stays on the fix, a drag cannot move it and a two-finger zoom keeps it centred. */
+    private var centreLocked = false
+        set(v) {
+            if (field == v) return
+            field = v
+            if (::mapView.isInitialized) mapView.centreLocked = v
+            relayout()
+        }
+
+    private var lastCentreTapMs = 0L
+    private val PREF_PINCH = "two_finger_zoom"
+    private var lastPinchLoadAtMs = 0L
+
+    private fun pinchChosen(): Boolean = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(PREF_PINCH, true)
+
+    private fun togglePinch() {
+        val on = !pinchChosen()
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(PREF_PINCH, on).apply()
+        mapView.pinchEnabled = on
+        refreshSettingsIfOpen()
+        toast(if (on) "Two-finger zoom is on." else "Two-finger zoom is off. Use Zoom + and Zoom \u2212.")
+    }
+
+    /**
+     * `Centre me`: one press centres and follows, a second press within [CENTRE_LOCK_MS] locks the map on the fix.
+     * While locked a press unlocks (and centres again).
+     */
+    private fun onCentreMePressed() {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (centreLocked) {
+            centreLocked = false
+            lastCentreTapMs = 0L
+            centreOnMe()
+            toast("Centre unlocked: dragging pans the map again.")
+            return
+        }
+        val second = now - lastCentreTapMs <= CENTRE_LOCK_MS
+        lastCentreTapMs = now
+        centreOnMe()
+        if (second && follow) {
+            lastCentreTapMs = 0L
+            centreLocked = true
+            toast("Centre locked on the GPS position. Press Centre me to unlock.")
+        }
+    }
+
+    private val CENTRE_LOCK_MS = 450L
 
     /** Map orientation: course, waypoint, or north. Cycled by the "Map up" button. */
     private val orientation = OrientationController()
@@ -272,6 +405,12 @@ class MapActivity : AppCompatActivity() {
     /** The network being read right now, so the same one is not started twice. */
     private var networkLoadingStem: String? = null
 
+    /**
+     * The network the crew last asked for. A load that finishes after the mode changed, or after another network was
+     * chosen, is kept for later but not adopted: it used to put a road network under a walker who had switched to trail.
+     */
+    private var wantedNetworkStem: String? = null
+
     /** The raster being used as a basemap, and the reason a candidate was refused. */
     private var rasterName: String? = null
     private var rasterStamp: String = ""
@@ -284,6 +423,7 @@ class MapActivity : AppCompatActivity() {
      * decoded for and dropped if the crew has moved on by the time it arrives.
      */
     private var rasterSource: org.gcap.core.raster.GeoTiff? = null
+    @Volatile private var rasterPyramid: org.gcap.core.raster.GeoTiffPyramid? = null
     /** One decode at a time; a pan does not queue up a screen of pixels per frame. */
     private val rasterWorker: java.util.concurrent.ExecutorService =
         java.util.concurrent.Executors.newSingleThreadExecutor { r ->
@@ -291,9 +431,15 @@ class MapActivity : AppCompatActivity() {
         }
     /** Bumped for each request so superseded decodes are discarded. */
     @Volatile private var rasterTicket = 0
+    private var rasterOomReported = false
     /** What the probe found for each raster, so Layer settings can say what is usable. */
     private var probeEntries: List<RasterEntry> = emptyList()
-    /** Magnetic heading for "Map up: compass". Null until the sensors are started. */
+    @Suppress("DEPRECATION")
+    private fun currentDisplayRotation(): Int =
+        if (Build.VERSION.SDK_INT >= 30) display?.rotation ?: android.view.Surface.ROTATION_0
+        else windowManager.defaultDisplay.rotation
+
+    /** Compass heading (grid north once a fix is in) for "Map up: compass". Null until the sensors are started. */
     private var compass: org.forestnav.app.map.CompassHeading? = null
 
     /** Which of [networks] the ACCESS/ROAD/TRAIL buttons have selected. */
@@ -305,15 +451,9 @@ class MapActivity : AppCompatActivity() {
     private fun lp(w: Int, weight: Float) =
         LinearLayout.LayoutParams(w, ViewGroup.LayoutParams.MATCH_PARENT, weight)
 
-    /** Conventional scale steps offered by the Zoom_IN / Zoom_OUT commands. */
-    private val SCALE_LADDER = intArrayOf(
-        500, 750, 1000, 1500, 2000, 3000, 4000, 5000, 7500, 10000, 15000, 20000,
-        25000, 40000, 50000, 75000, 100000, 150000, 200000, 250000, 400000, 500000,
-        750000, 1000000, 1500000, 2000000, 2500000, 3000000, 4000000,
-    )
-
     private val COMMAND_COLUMNS = MainGrid.COLUMNS
     private val PREFS = "forest_navigator"
+    private val REQ_NOTIFICATIONS = 71
     private val AIR_CALLS_STEM = "Air_Calls_YR_4"
     private val AIR_CALLS_ID_FIELD = "CALL_ID"
     private val AIR_CALLS_E_FIELD = "X_Coor"
@@ -331,11 +471,11 @@ class MapActivity : AppCompatActivity() {
     private val PREF_CUT_GAP_M = "cut_gap_m"
 
     /**
-     * `Navigation_mode`: on the ground or in the air. In the air two buttons change
-     * meaning, ROAD becoming Flight Path and TRAIL becoming ROUTE, which is why the grid
-     * is rebuilt whenever this changes.
+     * `Navigation_mode`: trail (on foot), road (in a vehicle) or helicopter. In the helicopter two buttons change
+     * meaning, ROAD becoming Flight Path and TRAIL becoming FLIGHT PLAN, and on foot the ROAD button is hidden,
+     * which is why the grid is rebuilt whenever this changes.
      */
-    private var navMode: NavMode = NavMode.GROUND
+    private var navMode: NavMode = NavMode.TRAIL
         set(value) {
             field = value
             getSharedPreferences(PREFS, MODE_PRIVATE).edit()
@@ -343,10 +483,19 @@ class MapActivity : AppCompatActivity() {
             relayout()
         }
 
-    private val nav = NavigationSession(NavMode.GROUND)
+    private val nav = NavigationSession(NavMode.TRAIL)
 
     /** One main-page command. Commands not yet built are shown disabled, not hidden. */
-    private data class Command(val label: String, val action: (() -> Unit)?, val command: Boolean = false)
+    private data class Command(
+        val label: String,
+        val action: (() -> Unit)?,
+        val command: Boolean = false,
+        /** Not shown in this mode; the cell stays empty so every other button keeps its place. */
+        val hidden: Boolean = false,
+        val id: String = "",
+        /** For a shared start/stop cell: the stop half is showing. */
+        val on: Boolean = false,
+    )
 
     /**
      * The main page, in the order `forest_navigator_ODS.ods` lays it out and with the
@@ -358,42 +507,50 @@ class MapActivity : AppCompatActivity() {
      */
     private val commands: List<Command>
         get() = MainGrid.buttons.map { b ->
-            val label = if (b.id == "map_up") mapUpLabel() else b.label(navMode)
-            Command(label, actionFor(b.id), b.id in COMMAND_IDS)
+            val on = isOn(b.id)
+            val label = when {
+                b.id == "map_up" -> mapUpLabel()
+                b.id == "centre_me" && centreLocked -> "Centre LOCKED"
+                else -> b.label(navMode, on)
+            }
+            Command(label, actionFor(b.id, on), b.id in COMMAND_IDS, hidden = !b.visibleIn(navMode), id = b.id, on = on)
         }
+
+    /** Whether the activity a shared start/stop cell controls is running, which decides the label it shows. */
+    private fun isOn(id: String): Boolean = when (id) {
+        "start_map" -> mapStarted
+        "record_track" -> TrackSession.state == TrackSession.State.RECORDING
+        "start_edit" -> editSession != null || lineSession != null
+        else -> false
+    }
 
     /**
      * Buttons that run something (Start/Save/Stop/Exit), as opposed to the ones that open
      * a list. They are coloured differently so the two are not confused under pressure.
      */
     private val COMMAND_IDS = setOf(
-        "start_map", "close_map", "exit", "start_edit", "stop_edit", "save_edits",
-        "start_track", "stop_track",
+        "start_map", "exit", "start_edit", "save_edits", "record_track",
     )
 
     /** What each button does, or null while it is still a placeholder. */
-    private fun actionFor(id: String): (() -> Unit)? = when (id) {
-        "start_map" -> { { startMap()} }
-        "close_map" -> { { closeMap()} }
+    private fun actionFor(id: String, on: Boolean = false): (() -> Unit)? = when (id) {
+        "start_map" -> if (on) { { closeMap() } } else { { startMap() } }
         "settings" -> { { showSettings() } }
-        "layer_settings" -> { { showLayerSettings() } }
         "verify_layers" -> { { verifyLayers() } }
-        "centre_me" -> { { centreOnMe() } }
+        "centre_me" -> { { onCentreMePressed() } }
         "zoom_in" -> { { stepZoom(finer = true) } }
         "zoom_out" -> { { stepZoom(finer = false) } }
-        "pan" -> { { goToPinned = false; toast("Drag the map to pan") } }
+        "pan" -> { { goToPinned = false; centreLocked = false; toast("Drag the map to pan") } }
         "map_up" -> { { showMapUpPicker() } }
         "auto_zoom" -> { { toggleAutoZoom() } }
         // The old button built every layer at once and ran out of memory on a large one.
         "network" -> { { showNetworkBuilder() } }
         "mob" -> { { mob() } }
-        "record_track" -> { { startRecording() } }
-        "start_edit" -> { { startEdit()} }
-        "stop_edit" -> { { stopEdit()} }
+        "record_track" -> if (on) { { stopRecording() } } else { { startRecording() } }
+        "start_edit" -> if (on) { { stopEdit() } } else { { startEdit() } }
         "save_edits" -> { { saveEdits()} }
         "add_point" -> { { armAddPoint() } }
         "exit" -> { { exitApp()} }
-        "stop_track" -> { { stopRecording()} }
         "go_to" -> { { goTo() } }
 
         "navigate" -> { { chooseNavigation() } }
@@ -404,7 +561,7 @@ class MapActivity : AppCompatActivity() {
         // In the air C5 is ROUTE, which shows the flight plan rather than choosing a network.
         "net_c5" -> {
             {
-                if (navMode == NavMode.AIR) showFlightPlan() else applyNavState(selectNetwork(id))
+                if (navMode.isHelicopter) showFlightPlan() else applyNavState(selectNetwork(id))
             }
         }
 
@@ -475,7 +632,7 @@ class MapActivity : AppCompatActivity() {
      * so they go straight to [startNavigation] without this list.
      */
     private fun chooseNavigation() {
-        val air = navMode == NavMode.AIR
+        val air = navMode.isHelicopter
         val planLayer = if (air) "flight_plan" else "route_plan1"
         val planLabel = if (air) "Flight plan ($planLayer)" else "Route plan ($planLayer)"
         // Remembered destinations come first, waypoint then Go to..., each only when chosen.
@@ -488,7 +645,7 @@ class MapActivity : AppCompatActivity() {
         }
         val fixed = listOf("To waypoint", "Go to\u2026", planLabel)
         val options = (recent.map { it.first } + fixed).toTypedArray()
-        android.app.AlertDialog.Builder(this)
+        StyledBuilder(this)
             .setTitle("Navigate to")
             .setItems(options) { _, which ->
                 when {
@@ -513,7 +670,7 @@ class MapActivity : AppCompatActivity() {
         d: org.gcap.core.nav.NavigationPlan.Destination,
         waypoint: Boolean,
     ) {
-        navPlan.setDestination(d.label, d.e, d.n, d.origin)
+        navPlan.setDestination(d.label, d.e, d.n, d.origin, z = d.z)
         if (waypoint) {
             wpE = d.e
             wpN = d.n
@@ -558,6 +715,8 @@ class MapActivity : AppCompatActivity() {
         }
         val ready = choice as org.gcap.core.nav.NavigationPlan.Resolution.Ready
         val d = ready.destination
+        navTargetZ = d.z.takeIf { it.isFinite() }
+        if (navTargetZ == null) fillTargetZFromDem(d.e, d.n)
 
         navigating = true
         val state = nav.start(d.label)
@@ -568,25 +727,27 @@ class MapActivity : AppCompatActivity() {
         // across country when a route along the access was available.
         val graph = selectedNetworkStem?.let { networks[it] }
         val networkReady = graph != null && graph.edges.isNotEmpty()
-        if (networkReady && (hasWaypoint || awaitingViaTap)) {
-            // How far off the network it lies decides whether to say nothing, say something,
-            // or ask: three different situations.
-            when (val snap = graph.snapWaypoint(d.e, d.n, waypointLimitM())) {
-                is org.gcap.core.nav.WaypointDecision.Direct ->
-                    beginNavigationTo(snap.targetE, snap.targetN, null)
-                is org.gcap.core.nav.WaypointDecision.Snapped ->
-                    beginNavigationTo(
-                        snap.targetE, snap.targetN,
-                        "Waypoint is ${snap.distanceM.toInt()} m off the line; going to the nearest point on it.",
-                    )
-                is org.gcap.core.nav.WaypointDecision.TooFar -> {
-                    if (snap.distanceM == Double.MAX_VALUE) {
-                        beginNavigationTo(snap.targetE, snap.targetN, null)
-                    } else {
-                        askViaPoint(snap, state.network ?: "the network")
-                    }
+        if (graph != null && networkReady && (hasWaypoint || awaitingViaTap)) {
+            // Finding the nearest road means measuring against every segment of the network, which on
+            // the 90,000-node roads graph is long enough to hold the screen; it runs on a worker.
+            val ticket = routeJobs.start()
+            routeBusy()
+            val limit = waypointLimitM()
+            Thread {
+                val snap = runCatching { graph.snapWaypoint(d.e, d.n, limit) }
+                runOnUiThread {
+                    if (!routeJobs.finish(ticket)) return@runOnUiThread
+                    clearRouteBusy()
+                    if (!navigating || isDestroyed) return@runOnUiThread
+                    snap.onSuccess { applyWaypointDecision(it, state) }
+                        .onFailure {
+                            android.util.Log.e("ForestNav", "waypoint check failed", it)
+                            beginNavigationTo(d.e, d.n, "Could not check how far the waypoint is from the network; going to it directly.")
+                        }
+                    if (navigating) applyNavState(state)
                 }
-            }
+            }.start()
+            return
         } else if (networkReady) {
             // A Go-to destination is a named spot, not a line to walk: go to the spot
             // itself and let plotNavRoute follow the network as far as it can reach.
@@ -599,10 +760,40 @@ class MapActivity : AppCompatActivity() {
             return
         } else {
             navPlan.useGuidance(org.gcap.core.nav.NavigationPlan.Guidance.DIRECT_LINE)
-            beginNavigationTo(d.e, d.n, "Direct line to ${d.label} (no network built)")
+            beginNavigationTo(
+                d.e, d.n,
+                // on foot a straight line is the normal way to go, not a shortfall to apologise for
+                if (navMode == NavMode.TRAIL) "Straight to ${d.label}" else "Direct line to ${d.label} (no network built)",
+            )
+            // not applyNavState: its "Navigating on Flight Path" would replace the note just shown, and there is no network
+            if (navigating && state.recentreOnGps) recentreOnGpsCourseUp()
+            return
         }
         if (!navigating) return
         applyNavState(state)
+    }
+
+    /**
+     * How far off the network it lies decides whether to say nothing, say something,
+     * or ask: three different situations.
+     */
+    private fun applyWaypointDecision(snap: org.gcap.core.nav.WaypointDecision, state: NavState) {
+        when (snap) {
+            is org.gcap.core.nav.WaypointDecision.Direct ->
+                beginNavigationTo(snap.targetE, snap.targetN, null)
+            is org.gcap.core.nav.WaypointDecision.Snapped ->
+                beginNavigationTo(
+                    snap.targetE, snap.targetN,
+                    "Waypoint is ${snap.distanceM.toInt()} m off the line; going to the nearest point on it.",
+                )
+            is org.gcap.core.nav.WaypointDecision.TooFar -> {
+                if (snap.distanceM == Double.MAX_VALUE) {
+                    beginNavigationTo(snap.targetE, snap.targetN, null)
+                } else {
+                    askViaPoint(snap, state.network ?: "the network")
+                }
+            }
+        }
     }
 
     /**
@@ -663,11 +854,13 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
                 setPadding(0, 0, 0, pad / 2)
             })
         }
-        val dlg = android.app.AlertDialog.Builder(this).setTitle(title).setView(root).create()
+        val dlg = StyledBuilder(this).setTitle(title).setView(root).create()
         for ((label, action) in options) {
             root.addView(Button(this).apply {
                 text = label
-                isAllCaps = false
+                // a command button, not Android grey: Cancel red, every other choice navy
+                DialogLook.style(this, if (label == "Cancel") DialogLook.Kind.STOP else DialogLook.Kind.NAVY)
+                minHeight = (48 * density).toInt()
                 setOnClickListener {
                     dlg.dismiss()
                     action()
@@ -739,7 +932,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         // computes the window from the old dimensions, so every shape is filtered out
         // and the layer comes back empty - which is why a saved MOB was invisible.
         mapView.post {
-            loadViewport(false)
+            loadViewport(false, force = true)
             updateOverlays()
         }
     }
@@ -766,16 +959,21 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
      * happened, because a crew driving a straight line through a swamp needs to know that
      * is what they are getting rather than believing they are on the access.
      */
-    private fun plotNavRoute() {
+    private fun plotNavRoute(rerouting: Boolean = false) {
+        // Whatever was being worked out is out of date the moment a new route is asked for.
+        routeJobs.cancel()
         val loc = latestLoc
-        val graph = navRouter?.graph
-        if (loc == null || graph == null || graph.edges.isEmpty() || navForceDirect) {
+        val router = navRouter
+        val graph = router?.graph
+        if (loc == null || router == null || graph == null || graph.edges.isEmpty() || navForceDirect) {
+            clearRouteBusy()
             // nothing to route along, or a straight line was asked for: draw what can honestly be drawn
             navRoutePoints = if (loc != null) {
                 val (e, n) = Utm.wgs84ToUtmZone(loc.latitude, loc.longitude, workingZone())
                 doubleArrayOf(e, n, navTargetE, navTargetN)
             } else DoubleArray(0)
             navStraightLine = navRoutePoints.isNotEmpty()
+            navGuidance = null
             mapView.setNavRoute(navRoutePoints)
             if (navForceDirect && navRoutePoints.isNotEmpty() && graph != null && graph.edges.isNotEmpty()) {
                 updateOverlays()
@@ -783,26 +981,72 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
             return
         }
         val (e, n) = Utm.wgs84ToUtmZone(loc.latitude, loc.longitude, workingZone())
-        val res = navRouter!!.route(e, n, navTargetE, navTargetN, maxSnapM = projectLimitM)
-        when (res) {
-            is org.gcap.core.nav.RouteResult.Ok -> {
-                navRoutePoints = org.gcap.core.nav.RouteGeometry.polyline(graph, res.path)
-                navStraightLine = false
-                mapView.setNavRoute(navRoutePoints)
+        val targetE = navTargetE
+        val targetN = navTargetN
+        val maxSnap = projectLimitM
+
+        // The search runs up to four times over the whole graph, so it is done on a worker. Until it answers
+        // there is no line to show: the previous one led to a different place, and a straight one would be a guess.
+        // A re-route keeps the old line and its turns on screen until the new ones arrive: a driver who has missed a
+        // turn still needs something to look at for the second or two the search takes.
+        if (!rerouting) {
+            navRoutePoints = DoubleArray(0)
+            navRemainingM = Double.NaN
+            navStraightLine = false
+            navGuidance = null
+            mapView.clearNavRoute()
+        }
+        rerouteGate.routed(android.os.SystemClock.elapsedRealtime())
+        val ticket = routeJobs.start()
+        if (rerouting) setBusy(REROUTE_BUSY) else routeBusy()
+        updateOverlays()
+        SafeWork.thread("route", { t ->
+            runOnUiThread {
+                if (!routeJobs.finish(ticket)) return@runOnUiThread
+                clearRouteBusy()
+                if (!navigating || isDestroyed) return@runOnUiThread
+                toast(if (t is OutOfMemoryError) "The phone ran out of memory finding the route" else "Could not work out the route")
+                updateOverlays()
             }
-            is org.gcap.core.nav.RouteResult.Failed -> {
-                // a network exists but will not serve this trip: straight line, and say so
-                navRoutePoints = doubleArrayOf(e, n, navTargetE, navTargetN)
-                navStraightLine = true
+        }) {
+            val t0 = System.currentTimeMillis()
+            val plan = org.gcap.core.nav.RoutePlanner.plan(router, e, n, targetE, targetN, maxSnap)
+            val ms = System.currentTimeMillis() - t0
+            runOnUiThread {
+                // overtaken by Stop, Direct line, another network or another destination: its answer is no longer wanted
+                if (!routeJobs.finish(ticket)) return@runOnUiThread
+                clearRouteBusy()
+                if (!navigating || isDestroyed) return@runOnUiThread
+                android.util.Log.i("NavDiag", "route found in ${ms}ms on ${graph.nodeCount} nodes: ${plan.javaClass.simpleName}")
+                navRoutePoints = plan.points
+                navStraightLine = plan is org.gcap.core.nav.RoutePlanner.Plan.Straight
+                navGuidance = (plan as? org.gcap.core.nav.RoutePlanner.Plan.OnNetwork)?.guidance
                 mapView.setNavRoute(navRoutePoints)
-                toast("Not on the built network (${res.reason}); drawing a direct line")
+                if (plan is org.gcap.core.nav.RoutePlanner.Plan.Straight) {
+                    // a network exists but will not serve this trip: straight line, and say so
+                    if (!rerouting || !rerouteWarned) {
+                        toast("Not on the built network (${plan.reason}); drawing a direct line")
+                    }
+                    rerouteWarned = true
+                } else {
+                    rerouteWarned = false
+                }
+                // Measured now rather than waiting for the next fix: a crew that presses Navigate
+                // and stops still needs a distance, and GPS can be minutes between fixes.
+                navRemainingM = plan.remainingM
+                updateOverlays()
             }
         }
-        // Measured now rather than waiting for the next fix: a crew that presses Navigate
-        // and stops still needs a distance, and GPS can be minutes between fixes.
-        navRemainingM = org.gcap.core.nav.RouteGeometry.remainingM(navRoutePoints, e, n)
-        // refresh now: GPS can be minutes between fixes, and the crew pressed a button
-        updateOverlays()
+    }
+
+    /** At most one route is wanted at a time; the newest request is the only one allowed to draw. */
+    private val routeJobs = org.gcap.core.nav.LatestOnly()
+
+    private fun routeBusy() = setBusy(ROUTE_BUSY)
+
+    /** Only takes the label down if it is still the route's: another job may have put its own there. */
+    private fun clearRouteBusy() {
+        if (mapView.loadProgress == ROUTE_BUSY || mapView.loadProgress == REROUTE_BUSY) clearBusy()
     }
 
     /** The route being followed, so the readout can measure along it rather than as the crow flies. */
@@ -821,6 +1065,18 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
 
     /** Ask for a straight line to the target whatever the network would prefer. */
     private var navForceDirect = false
+
+    /** Height in metres of the destination when its layer states one. */
+    private var navTargetZ: Double? = null
+
+    /** The turns along the network route being driven, or null on a direct line. */
+    private var navGuidance: org.gcap.core.nav.RouteGuidance? = null
+
+    /** Decides when a vehicle that has left the route gets a new one. */
+    private val rerouteGate = org.gcap.core.nav.RerouteGate()
+
+    /** The fallback to a straight line has been announced for this trip; a re-route does not repeat it every 12 s. */
+    private var rerouteWarned = false
 
     /** Metres left along the drawn route, updated as fixes arrive. */
     private var navRemainingM = Double.NaN
@@ -929,18 +1185,67 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
     }
 
     private fun stopNavigation() {
+        endNavigationOnMap()
+        updateOverlays()
+        applyNavState(nav.stop())
+    }
+
+    /**
+     * Take the route, its turns and the busy label off the map. Shared by Stop_Navigating and a change of mode: the
+     * mode change told the crew navigation had stopped while the old route, its dial and its re-routing carried on.
+     */
+    private fun endNavigationOnMap() {
+        routeJobs.cancel()
+        clearRouteBusy()
         navigating = false
         navRoutePoints = DoubleArray(0)
         navRemainingM = Double.NaN
         navStraightLine = false
         navForceDirect = false
+        navGuidance = null
+        rerouteWarned = false
         mapView.clearNavRoute()
-        updateOverlays()
-        applyNavState(nav.stop())
+        // on foot a network is chosen for one trip; the next Navigate starts straight again
+        if (navMode == NavMode.TRAIL && selectedNetworkStem != null) {
+            selectedNetworkStem = null
+            wantedNetworkStem = null
+            navRouter = null
+            updateNetworkReport()
+        }
     }
 
     /** True between Navigate and Stop_Navigating. */
     private var navigating = false
+        set(value) {
+            field = value
+            applyKeepAwake()
+        }
+
+    private val PREF_KEEP_AWAKE = "keep_screen_on_navigating"
+
+    private fun keepAwakeChosen(): Boolean =
+        getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(PREF_KEEP_AWAKE, false)
+
+    /**
+     * The screen stays lit while navigating, if the crew chose that. Off by default: a lit screen costs battery,
+     * and a phone that locks mid-trip is exactly when the position on it stops being the current one.
+     */
+    private fun applyKeepAwake() {
+        val want = navigating && keepAwakeChosen()
+        if (want) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    private fun toggleKeepAwake() {
+        val on = !keepAwakeChosen()
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(PREF_KEEP_AWAKE, on).apply()
+        applyKeepAwake()
+        refreshSettingsIfOpen()
+        toast(
+            if (on) "The screen will stay on while navigating."
+            else "The screen may lock while navigating. The map says how old the last GPS position is.",
+        )
+    }
 
     /**
      * `Waypoint`: choose a target from the waypoints layer named in Settings.
@@ -968,47 +1273,89 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
      */
     private fun showFlightPlan() {
         val dir = mapDir ?: run { toast("Load the project folder first."); return }
-        val shpName = dir.listFiles().firstOrNull {
-            it.endsWith(".shp", true) && it.substringBeforeLast('.').equals(AIR_CALLS_STEM, true)
-        }
-        if (shpName == null) {
-            toast("No $AIR_CALLS_STEM.shp in the project folder.")
-            return
-        }
-        val names = fieldLabels(dir, shpName, AIR_CALLS_ID_FIELD)
-        val xs = fieldLabels(dir, shpName, AIR_CALLS_E_FIELD)
-        val ys = fieldLabels(dir, shpName, AIR_CALLS_N_FIELD)
-        if (names.size != xs.size || names.size != ys.size || names.isEmpty()) {
-            toast("$AIR_CALLS_STEM.dbf has no usable $AIR_CALLS_ID_FIELD / $AIR_CALLS_E_FIELD / $AIR_CALLS_N_FIELD.")
-            return
-        }
-        val calls = ArrayList<AirCall>()
-        for (i in names.indices) {
-            val e = xs[i].trim().toDoubleOrNull() ?: continue
-            val n = ys[i].trim().toDoubleOrNull() ?: continue
-            val nm = names[i].trim()
-            if (nm.isEmpty()) continue
-            calls.add(AirCall(nm, e, n))
-        }
-        if (calls.isEmpty()) { toast("No air calls found."); return }
-
-        // Assembling the flown line from ~1200 fragments takes a few seconds and
-        // would freeze the map, so it runs where layer loading runs. The straight
-        // plan stays as the fallback when flight_path.shp is missing or unreadable.
-        toast("Assembling the flight plan…")
-        val callsSnapshot = ArrayList(calls)
-        shapeLoader.execute {
-            val path = flightPathLines()
-            val plan = if (path != null) {
-                runCatching { FlightPlan.buildFromFlownLines(callsSnapshot, path) }
-                    .getOrElse { FlightPlan.build(callsSnapshot) }
-            } else FlightPlan.build(callsSnapshot)
-            runOnUiThread {
-                if (!mapStarted) return@runOnUiThread
-                renderFlightPlan(plan)
+        if (flightPlanBusy) { toast("The flight plan is already being assembled."); return }
+        flightPlanBusy = true
+        // The folder listing, the air-calls table and the flight path are all read on the worker, behind a
+        // box that blocks taps; the screen only ever sees the finished result.
+        ProgressRun.run(this, "Flight plan", "Reading the air calls...", { report ->
+            val t0 = System.currentTimeMillis()
+            val read = readAirCalls(dir)
+            val t1 = System.currentTimeMillis()
+            if (read.problem != null) {
+                FlightPlanJob(emptyList(), null, read.problem)
+            } else {
+                report("Reading the flown path...")
+                val path = try {
+                    flightPathRead()
+                } catch (t: Throwable) {
+                    FlightPathRead(
+                        null,
+                        if (t is OutOfMemoryError) "the phone ran out of memory reading $FLIGHT_PATH_STEM.shp"
+                        else "$FLIGHT_PATH_STEM.shp could not be read (${t.javaClass.simpleName})",
+                    )
+                }
+                val t2 = System.currentTimeMillis()
+                report("Assembling the flight plan...")
+                val built = FlightPlanBuilder.build(read.calls, path.lines, path.problem)
+                android.util.Log.i(
+                    "NavDiag",
+                    "flight plan: airCalls=${t1 - t0}ms flightPath=${t2 - t1}ms assemble=${System.currentTimeMillis() - t2}ms",
+                )
+                FlightPlanJob(read.calls, built, null)
             }
-        }
+        }) { result -> onFlightPlanBuilt(result) }
     }
+
+    private class FlightPlanJob(val calls: List<AirCall>, val built: PlanBuild?, val problem: String?)
+
+    private class FlightPathRead(val lines: List<DoubleArray>?, val problem: String?)
+
+    private var flightPlanBusy = false
+    private var exportBusy = false
+    private var flightPlanCalls: List<AirCall>? = null
+
+    /** Why the plan on the map is straight lines, or null when it is drawn on the flown line. */
+    private var flightPlanFallback: String? = null
+
+    private fun onFlightPlanBuilt(result: Result<FlightPlanJob>) {
+        flightPlanBusy = false
+        val job = result.getOrNull()
+        if (job == null) {
+            val err = result.exceptionOrNull()
+            StyledBuilder(this)
+                .setTitle("Flight plan not built")
+                .setMessage(
+                    "Something went wrong assembling the plan (${err?.javaClass?.simpleName ?: "unknown"}). " +
+                        "No plan was drawn.",
+                )
+                .setPositiveButton("OK", null)
+                .show()
+            return
+        }
+        job.problem?.let { toast(it); return }
+        val built = job.built ?: return
+        if (!mapStarted || isDestroyed) return
+        flightPlanCalls = job.calls
+        val tr = System.currentTimeMillis()
+        when (built) {
+            is PlanBuild.Flown -> renderFlightPlan(built.plan, null)
+            is PlanBuild.StraightFallback -> renderFlightPlan(built.plan, built.reason)
+        }
+        android.util.Log.i("NavDiag", "flight plan: put on the map in ${System.currentTimeMillis() - tr}ms (main thread)")
+    }
+
+    /** Clear the plan and everything that describes it. */
+    private fun discardFlightPlan() {
+        flightPlan = null
+        flightPlanCalls = null
+        flightPlanFallback = null
+        planSession = null
+        mapView.clearFlightPlan()
+    }
+
+    /** The top-of-map line, with a standing reminder while the plan on screen is only straight lines. */
+    private fun planBanner(note: String): String =
+        if (flightPlanFallback != null) "STRAIGHT LINES ONLY - $note" else note
 
     /**
      * The whole recorded flight path, as flat polylines.
@@ -1019,20 +1366,27 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
      * handling in `buildLayers`, so a flight path in WGS84 or a foreign UTM zone
      * is still placed correctly in the working zone.
      */
-    private fun flightPathLines(fileStem: String = FLIGHT_PATH_STEM): List<DoubleArray>? {
-        val dir = mapDir ?: return null
+    private fun flightPathLines(fileStem: String = FLIGHT_PATH_STEM): List<DoubleArray>? =
+        flightPathRead(fileStem).lines
+
+    /** The same read, saying why when there is nothing usable. */
+    private fun flightPathRead(fileStem: String = FLIGHT_PATH_STEM): FlightPathRead {
+        val dir = mapDir ?: return FlightPathRead(null, "no project folder is open")
         val f = dir.listFiles().firstOrNull {
             it.endsWith(".shp", true) && it.substringBeforeLast('.').equals(fileStem, true)
-        } ?: return null
-        val bytes = runCatching { dir.readFile(f) }.getOrNull() ?: return null
+        } ?: return FlightPathRead(null, "$fileStem.shp is not in the project folder")
+        val bytes = runCatching { dir.readFile(f) }.getOrNull()
+            ?: return FlightPathRead(null, "$f could not be read")
         val layerCrs = runCatching { Utm.classify(prjFor(dir, f)) }.getOrNull()
-        if (layerCrs == null || layerCrs.kind == Utm.Crs.OTHER) return null
+        if (layerCrs == null || layerCrs.kind == Utm.Crs.OTHER) {
+            return FlightPathRead(null, "$f is in a coordinate system this app does not recognise")
+        }
         val raw = try {
             ShpFormat.readShp(bytes, -1e18, -1e18, 1e18, 1e18)
-        } catch (e: Exception) { return null }
+        } catch (e: Exception) { return FlightPathRead(null, "$f is not a readable shapefile") }
         val foreignZone = layerCrs.kind == Utm.Crs.UTM_METERS && layerCrs.utmZone != workingZone()
         val geo = layerCrs.kind == Utm.Crs.WGS84_DEGREES || layerCrs.kind == Utm.Crs.ALBERS || foreignZone
-        val shapes = if (geo) projectShapes(raw, layerCrs.kind, f, layerCrs.utmZone) else raw
+        val shapes = if (geo) projectShapes(raw, layerCrs.kind, f, layerCrs.utmZone, layerCrs.southern) else raw
         val out = ArrayList<DoubleArray>()
         for (s in shapes) {
             for (part in s.parts) {
@@ -1042,7 +1396,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
                 out.add(line)
             }
         }
-        return out.ifEmpty { null }
+        return if (out.isEmpty()) FlightPathRead(null, "$f has no lines") else FlightPathRead(out, null)
     }
 
     // ---- build_FLIGHT_LINE ---------------------------------------------------
@@ -1070,27 +1424,17 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
      * The air calls, in the order the layer holds them, as the flight line builder needs
      * them. Returns the calls, or the reason there are none.
      */
-    private fun readAirCalls(dir: SafMapDir): Pair<List<AirCall>, String?> {
+    private fun readAirCalls(dir: SafMapDir): AirCallsTable.Read {
         val shp = dir.listFiles().firstOrNull {
             it.endsWith(".shp", true) && it.substringBeforeLast('.').equals(AIR_CALLS_STEM, true)
-        } ?: return emptyList<AirCall>() to "No $AIR_CALLS_STEM.shp in the project folder."
-        val names = fieldLabels(dir, shp, AIR_CALLS_ID_FIELD)
-        val xs = fieldLabels(dir, shp, AIR_CALLS_E_FIELD)
-        val ys = fieldLabels(dir, shp, AIR_CALLS_N_FIELD)
-        if (names.size != xs.size || names.size != ys.size || names.isEmpty()) {
-            return emptyList<AirCall>() to
-                "$AIR_CALLS_STEM.dbf has no usable $AIR_CALLS_ID_FIELD / $AIR_CALLS_E_FIELD / $AIR_CALLS_N_FIELD."
-        }
-        val calls = ArrayList<AirCall>()
-        for (i in names.indices) {
-            val e = xs[i].trim().toDoubleOrNull() ?: continue
-            val n = ys[i].trim().toDoubleOrNull() ?: continue
-            val nm = names[i].trim()
-            if (nm.isEmpty()) continue
-            calls.add(AirCall(nm, e, n))
-        }
-        return if (calls.isEmpty()) emptyList<AirCall>() to "No air calls found in $AIR_CALLS_STEM.shp."
-        else calls to null
+        } ?: return AirCallsTable.Read(emptyList(), "No $AIR_CALLS_STEM.shp in the project folder.")
+        val stem = shp.substringBeforeLast('.')
+        val dbf = dir.listFiles().firstOrNull {
+            it.substringBeforeLast('.').equals(stem, true) && it.endsWith(".dbf", true)
+        } ?: return AirCallsTable.Read(emptyList(), "$stem.dbf is not in the project folder.")
+        val bytes = runCatching { dir.readFile(dbf) }.getOrNull()
+            ?: return AirCallsTable.Read(emptyList(), "$dbf could not be read.")
+        return AirCallsTable.parse(bytes, AIR_CALLS_STEM, AIR_CALLS_ID_FIELD, AIR_CALLS_E_FIELD, AIR_CALLS_N_FIELD)
     }
 
     /**
@@ -1105,8 +1449,9 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
             ?: return FlightLineOutcome.Failed(
                 "$pathFile could not be read, or it is in a coordinate system this app does not recognise.",
             )
-        val (calls, err) = readAirCalls(dir)
-        if (err != null) return FlightLineOutcome.Failed(err)
+        val read = readAirCalls(dir)
+        read.problem?.let { return FlightLineOutcome.Failed(it) }
+        val calls = read.calls
 
         val res = org.gcap.core.nav.FlightLinePipeline.run(lines, calls)
         val text = res.report.describe()
@@ -1158,7 +1503,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         if (files.size == 1) {
             confirmFlightPath(dir, files[0])
         } else {
-            android.app.AlertDialog.Builder(this)
+            StyledBuilder(this)
                 .setTitle("Which flight path?")
                 .setItems(files.toTypedArray()) { _, which -> confirmFlightPath(dir, files[which]) }
                 .setNegativeButton("Cancel", null)
@@ -1167,7 +1512,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
     }
 
     private fun confirmFlightPath(dir: SafMapDir, pathFile: String) {
-        android.app.AlertDialog.Builder(this)
+        StyledBuilder(this)
             .setTitle("Build flight line?")
             .setMessage("Build a continuous, filleted flight line from $pathFile?")
             .setPositiveButton("Yes") { _, _ -> askFlightLineName(dir, pathFile) }
@@ -1181,7 +1526,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
             setSelection(text.length)
             setSingleLine(true)
         }
-        android.app.AlertDialog.Builder(this)
+        StyledBuilder(this)
             .setTitle("Name of the new line layer")
             .setMessage("The .shp extension is added for you.")
             .setView(input)
@@ -1194,7 +1539,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
                         toast("Choose another name: that would overwrite the flight path itself.")
                     dir.listFiles().any {
                         it.endsWith(".shp", true) && it.substringBeforeLast('.').equals(stem, true)
-                    } -> android.app.AlertDialog.Builder(this)
+                    } -> StyledBuilder(this, navy = setOf("Cancel"))
                         .setTitle("Replace $stem.shp?")
                         .setMessage("A layer called $stem already exists. Replacing it cannot be undone.")
                         .setPositiveButton("Replace") { _, _ -> runFlightLineBuild(dir, pathFile, stem) }
@@ -1227,14 +1572,14 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
                         refreshSettingsIfOpen()
                         // The new layer appears on the map once the map has reloaded its layers.
                         if (mapStarted) { closeMap(); startMap() }
-                        android.app.AlertDialog.Builder(this)
+                        StyledBuilder(this)
                             .setTitle("Flight line built")
                             .setMessage("${outcome.stem}.shp: ${outcome.lines} continuous line(s).\n\n${outcome.report}")
                             .setPositiveButton("OK", null)
                             .show()
                     }
                     is FlightLineOutcome.Failed -> {
-                        android.app.AlertDialog.Builder(this)
+                        StyledBuilder(this)
                             .setTitle("Flight line not built")
                             .setMessage(
                                 outcome.reason +
@@ -1250,12 +1595,15 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
     }
 
     /** Put an assembled plan on the map and offer a start call. */
-    private fun renderFlightPlan(plan: FlightPlan) {
+    private fun renderFlightPlan(plan: FlightPlan, fallbackReason: String?) {
         flightPlan = plan
+        flightPlanFallback = fallbackReason
         val nextIndex = nextTransectIndex(plan)
+        // plan.transects builds a new list on every call, so asking it once per leg was quadratic
+        val nextSeg = plan.transects.getOrNull(nextIndex)
         val lines = ArrayList<MapCanvasView.PlanLine>()
         for (seg in plan.segments) {
-            val isNext = plan.transects.indexOf(seg) == nextIndex
+            val isNext = seg === nextSeg
             lines += MapCanvasView.PlanLine(
                 seg.geometry,
                 when {
@@ -1273,7 +1621,11 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         val next = plan.transectAt(nextIndex)
         val note = next?.let { "Next: ${it.from.name} to ${it.to.name}" } ?: "Plan complete"
         val nextNames = next?.let { setOf(it.from.name, it.to.name) } ?: emptySet()
-        mapView.setFlightPlan(lines, markers, note, nextNames)
+        mapView.setFlightPlan(lines, markers, planBanner(note), nextNames)
+        if (fallbackReason != null) {
+            warnStraightLinePlan(plan, fallbackReason)
+            return
+        }
         val traced = plan.segments.count { it.traced }
         toast(
             "${plan.tripleCount} transects, ${plan.transits.size} transits. " +
@@ -1281,6 +1633,23 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
                 else "${plan.segments.size - traced} legs without path geometry.",
         )
         askWhereToStart(plan)
+    }
+
+    /** Not a toast: a straight-line plan looks like a real one, and flying it can cross ground that was avoided on purpose. */
+    private fun warnStraightLinePlan(plan: FlightPlan, reason: String) {
+        StyledBuilder(this)
+            .setTitle("STRAIGHT-LINE PLAN")
+            .setMessage(
+                "The flight plan could NOT be drawn on the flown line, so every leg is a straight line between calls.\n\n" +
+                    "Why: $reason.\n\n" +
+                    "A straight line can cross ground the pilot deliberately avoided, such as peaks and ridges. " +
+                    "Do not fly this plan as it is shown. Fix the flight path layer and press FLIGHT PLAN again.\n\n" +
+                    "While this plan is on the map, \"STRAIGHT LINES ONLY\" stays at the top of the screen.",
+            )
+            .setCancelable(false)
+            .setPositiveButton("Show it anyway") { _, _ -> askWhereToStart(plan) }
+            .setNegativeButton("Discard plan") { _, _ -> discardFlightPlan() }
+            .show()
     }
 
     /**
@@ -1298,7 +1667,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         // a long list is unusable in a dialog, so offer the transect starts in order
         val transectStarts = plan.transects.map { it.from.name }
         val items = (transectStarts + names.filter { it !in transectStarts }.take(0)).toTypedArray()
-        android.app.AlertDialog.Builder(this)
+        StyledBuilder(this)
             .setTitle("Start the flight plan at")
             .setItems(items) { _, which ->
                 val chosen = items[which]
@@ -1350,7 +1719,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
                 "${progress.callsRemaining} calls left"
             PlanPhase.COMPLETE -> "Flight plan complete"
         }
-        mapView.setFlightPlan(lines, markers, note, setOfNotNull(target))
+        mapView.setFlightPlan(lines, markers, planBanner(note), setOfNotNull(target))
     }
 
     /** Called on every fix while a flight plan is being flown. */
@@ -1386,27 +1755,42 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
     private fun pickWaypoint(navigateAfter: Boolean = false) {
         navigateOncePicked = navigateAfter
         val dir = mapDir ?: run { toast("Pick a folder first"); return }
-        // Prefer what the project chose in Settings; fall back to the built-in default.
-        val ps = readProjectSettings(dir)
-        val layer = ps.waypointLayer.ifBlank { LayerStyle.Settings().waypointLayer }
-        val column = ps.waypointField.ifBlank { LayerStyle.Settings().waypointColumn }
-        val names = waypointNames(layer, column)
-        if (names.isEmpty()) {
-            toast("No waypoints in $layer.$column. Set it in Settings.")
-            return
-        }
-        val labels = names.toTypedArray()
-        android.app.AlertDialog.Builder(this)
-            .setTitle("Waypoint in $layer")
-            .setItems(labels) { _, which -> chooseWaypoint(labels[which], layer, column) }
-            .setNeutralButton("Change field") { _, _ ->
-                pickLayerThenField("Waypoints", pointLayerNames(dir), dir, layer, column) { l, f ->
-                    writeProjectSettings(dir, ps.copy(waypointLayer = l, waypointField = f))
-                    toast("Waypoints now $l.$f")
-                }
+        // The waypoint table is read whole to list its names; behind a box, like the other pickers.
+        ProgressRun.run(this, "Waypoint", "Reading the waypoint layer…", { _ ->
+            // Prefer what the project chose in Settings; fall back to the built-in default.
+            val ps = readProjectSettings(dir)
+            val layer = ps.waypointLayer.ifBlank { LayerStyle.Settings().waypointLayer }
+            val column = ps.waypointField.ifBlank { LayerStyle.Settings().waypointColumn }
+            Triple(ps, Pair(layer, column), waypointNames(layer, column))
+        }) { result ->
+            val read = result.getOrNull()
+            if (read == null) {
+                toast("Could not read the waypoints: ${result.exceptionOrNull()?.javaClass?.simpleName ?: "unknown problem"}")
+                navigateOncePicked = false
+                return@run
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+            val (ps, where, names) = read
+            val (layer, column) = where
+            if (names.isEmpty()) {
+                toast("No waypoints in $layer.$column. Set it in Settings.")
+                navigateOncePicked = false
+                return@run
+            }
+            val labels = names.toTypedArray()
+            StyledBuilder(this)
+                .setTitle("Waypoint in $layer")
+                .setItems(labels) { _, which -> chooseWaypoint(labels[which], layer, column) }
+                .setNeutralButton("Change field") { _, _ ->
+                    withPointLayers(dir) { layers ->
+                        pickLayerThenField("Waypoints", layers, dir, layer, column) { l, f ->
+                            writeProjectSettings(dir, ps.copy(waypointLayer = l, waypointField = f))
+                            toast("Waypoints now $l.$f")
+                        }
+                    }
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
     }
 
     /**
@@ -1431,7 +1815,16 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         applyNavState(nav.setTarget(label))
         // Prefer the layer the label came from, projected; fall back to a drawn layer.
         val dir = mapDir
-        val pos = dir?.let { positionInLayer(it, layerName, column, label) } ?: positionOfLabel(label)
+        if (dir == null) { placeWaypoint(label, positionOfLabel(label)); return }
+        // finding the label's position reads the layer's points and table whole, so it runs behind a box
+        ProgressRun.run(this, "Waypoint", "Finding $label…", { _ ->
+            positionInLayer(dir, layerName, column, label)
+        }) { result ->
+            placeWaypoint(label, result.getOrNull() ?: positionOfLabel(label))
+        }
+    }
+
+    private fun placeWaypoint(label: String, pos: DoubleArray?) {
         if (pos == null) {
             // the label exists but its position could not be found: say so rather than
             // leaving stale coordinates behind to be measured to
@@ -1447,7 +1840,8 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         hasWaypoint = true
         wpLabel = label
         navPlan.setDestination(label, pos[0], pos[1],
-            org.gcap.core.nav.NavigationPlan.Destination.Origin.WAYPOINT)
+            org.gcap.core.nav.NavigationPlan.Destination.Origin.WAYPOINT,
+            z = pos.getOrNull(2) ?: Double.NaN)
         lastWaypointDest = navPlan.destination
         mapView.setP1P2P3(listOf(Triple(label, wpE, wpN)))
         updateOverlays()
@@ -1495,10 +1889,16 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         val idx = org.gcap.core.PointStore.indexOf(dbf, col, label)
         if (idx < 0) return null
         val raw = org.gcap.core.PointStore.coordAt(shp, idx) ?: return null
+        // height, when the layer states one: the point's own Z, then an ELEVATION-type field
+        val z = org.gcap.core.PointStore.elevationAt(shp, dbf, idx)
         val layerCrs = Utm.classify(prjFor(dir, "$layerName.shp"))
-        if (layerCrs.kind == Utm.Crs.UTM_METERS) return raw
-        val (easting, northing) = Utm.wgs84ToUtmZone(raw[1], raw[0], workingZone())
-        return doubleArrayOf(easting, northing)
+        val en = if (layerCrs.kind == Utm.Crs.UTM_METERS) {
+            doubleArrayOf(raw[0], raw[1])
+        } else {
+            val (easting, northing) = Utm.wgs84ToUtmZone(raw[1], raw[0], workingZone())
+            doubleArrayOf(easting, northing)
+        }
+        return if (z == null) en else doubleArrayOf(en[0], en[1], z)
     }
 
     /**
@@ -1523,7 +1923,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         onSave: (String) -> Unit,
     ) {
         val chosen = intArrayOf(options.indexOf(current).coerceAtLeast(0))
-        android.app.AlertDialog.Builder(this)
+        StyledBuilder(this)
             .setTitle(title)
             .setSingleChoiceItems(options.toTypedArray(), chosen[0]) { _, w -> chosen[0] = w }
             .setPositiveButton("Save") { _, _ ->
@@ -1558,19 +1958,26 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         clearWaypoint()
     }
 
-    /** Point layers in the folder, for the Settings pickers. */
-    private fun pointLayerNames(dir: SafMapDir): List<String> =
-        dir.listFiles()
-            .filter { it.endsWith(".shp", true) }
-            .filter { f ->
+    /**
+     * Point layers, then [then] on the main thread. Telling a point layer from a line or polygon layer means reading
+     * every file's header, which is slow enough over the folder to hold the screen once there are a dozen layers.
+     */
+    private fun withPointLayers(dir: SafMapDir, then: (List<String>) -> Unit) {
+        ProgressRun.run(this, "Point layers", "Listing the layers…", { report ->
+            val shp = dir.listFiles().filter { it.endsWith(".shp", true) }
+            shp.mapIndexedNotNull { i, f ->
+                report("Checking layer ${i + 1} of ${shp.size}\n${f.substringBeforeLast('.')}")
                 val head = runCatching { dir.readHeader(f, 100) }.getOrNull()
                 val info = head?.let { runCatching { org.gcap.core.ShpFormat.shpHeader(it) }.getOrNull() }
-                org.forestnav.app.map.LayerStyle.kindFor(info?.shapeType) ==
-                    MapCanvasView.MapLayer.Kind.POINT
-            }
-            .map { it.substringBeforeLast('.') }
-            .distinct()
-            .sorted()
+                if (org.forestnav.app.map.LayerStyle.kindFor(info?.shapeType) == MapCanvasView.MapLayer.Kind.POINT)
+                    f.substringBeforeLast('.') else null
+            }.distinct().sorted()
+        }) { result ->
+            val layers = result.getOrNull()
+            if (layers == null) toast("Could not look at the layers: ${result.exceptionOrNull()?.javaClass?.simpleName ?: "unknown problem"}")
+            else then(layers)
+        }
+    }
 
     /** DBF fields of a layer, as "NAME (C)" style labels, for a dropdown. */
     private fun fieldChoices(dir: SafMapDir, layerStem: String): List<String> {
@@ -1601,30 +2008,35 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
     ) {
         if (layers.isEmpty()) { toast("No point layers in this folder"); return }
         val layerIndex = intArrayOf(layers.indexOf(currentLayer).coerceAtLeast(0))
-        android.app.AlertDialog.Builder(this)
+        StyledBuilder(this)
             .setTitle("Choose $title layer")
             .setSingleChoiceItems(layers.toTypedArray(), layerIndex[0]) { _, w -> layerIndex[0] = w }
             .setPositiveButton("Next") { _, _ ->
                 val layer = layers[layerIndex[0]]
-                val fields = fieldChoices(dir, layer)
-                if (fields.isEmpty()) {
-                    onPicked(layer, currentField)
-                    showSettings()
-                    return@setPositiveButton
-                }
-                val start = fields.indexOfFirst { it.startsWith("$currentField (") }
-                    .let { if (it >= 0) it else 0 }
-                val fieldIndex = intArrayOf(start)
-                android.app.AlertDialog.Builder(this)
-                    .setTitle("$title field in $layer")
-                    .setSingleChoiceItems(fields.toTypedArray(), fieldIndex[0]) { _, w -> fieldIndex[0] = w }
-                    .setPositiveButton("Save") { _, _ ->
-                        val field = fields[fieldIndex[0]].substringBefore(" (")
-                        onPicked(layer, field)
+                // the layer's table is read to list its fields; behind a box, not on the screen thread
+                ProgressRun.run(this, "Fields", "Reading the fields of $layer…", { _ ->
+                    fieldChoices(dir, layer)
+                }) { result ->
+                    val fields = result.getOrNull().orEmpty()
+                    if (fields.isEmpty()) {
+                        onPicked(layer, currentField)
                         showSettings()
+                        return@run
                     }
-                    .setNegativeButton("Cancel", null)
-                    .show()
+                    val start = fields.indexOfFirst { it.startsWith("$currentField (") }
+                        .let { if (it >= 0) it else 0 }
+                    val fieldIndex = intArrayOf(start)
+                    StyledBuilder(this)
+                        .setTitle("$title field in $layer")
+                        .setSingleChoiceItems(fields.toTypedArray(), fieldIndex[0]) { _, w -> fieldIndex[0] = w }
+                        .setPositiveButton("Save") { _, _ ->
+                            val field = fields[fieldIndex[0]].substringBefore(" (")
+                            onPicked(layer, field)
+                            showSettings()
+                        }
+                        .setNegativeButton("Cancel", null)
+                        .show()
+                }
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -1790,6 +2202,24 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
             "Working folder",
             dir?.let { folderName(it) } ?: "not set",
         ) { pickFolder.launch(null) }
+        root.addView(android.widget.Button(this).apply {
+            text = "LAYERS SETTINGS"
+            textSize = 15f
+            setTextColor(0xFF000000.toInt())
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(0xFF90CAF9.toInt())
+                setStroke((2 * density).toInt().coerceAtLeast(2), 0xFF1565C0.toInt())
+            }
+            setOnClickListener {
+                // hidden, not closed: Layer settings comes back here, and its unsaved Settings changes stay undoable
+                settingsDialog?.hide()
+                settingsHidden = true
+                showLayerSettings()
+            }
+            layoutParams = android.widget.LinearLayout.LayoutParams(-1, -2).apply {
+                topMargin = (4 * density).toInt()
+            }
+        })
 
         section("NAVIGATION")
         // Show the mode actually in force, not the stored default: the stored value only
@@ -1805,31 +2235,41 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
             }
         }
         actionLabelRow("Waypoint projection limit", "${projectLimitM.toInt()} m") { promptProjectionLimit() }
+        button("Keep screen on while navigating: ${if (keepAwakeChosen()) "on" else "off"}") { toggleKeepAwake() }
+        button("Two-finger zoom: ${if (pinchChosen()) "on" else "off"}") { togglePinch() }
+        actionLabelRow("Installer", org.forestnav.app.map.DeviceProfile.current.label) {
+            toast("Built for the ${org.forestnav.app.map.DeviceProfile.current.label}; running on ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}.")
+        }
 
         // These three are the ones a survey actually changes per project, so each has a
         // button that opens layer-then-field pickers fed from the folder's own DBFs.
         if (dir != null) {
-            val layers = pointLayerNames(dir)
             val ps = readProjectSettings(dir)
             actionLabelRow("Go to\u2026", listOf(cfg.goToLayer, cfg.goToField)
                 .filter { it.isNotBlank() }.joinToString(" \u00b7 ").ifBlank { "choose" }) {
-                pickLayerThenField("Go to", layers, dir, cfg.goToLayer, cfg.goToField) { l, f ->
-                    writeProjectSettings(dir, ps.copy(goToLayer = l, goToField = f))
-                    applyResolvedSettings()
+                withPointLayers(dir) { layers ->
+                    pickLayerThenField("Go to", layers, dir, cfg.goToLayer, cfg.goToField) { l, f ->
+                        writeProjectSettings(dir, ps.copy(goToLayer = l, goToField = f))
+                        applyResolvedSettings()
+                    }
                 }
             }
             actionLabelRow("Waypoints", listOf(ps.waypointLayer, ps.waypointField)
                 .filter { it.isNotBlank() }.joinToString(" \u00b7 ").ifBlank { "choose" }) {
-                pickLayerThenField("Waypoints", layers, dir, ps.waypointLayer, ps.waypointField) { l, f ->
-                    writeProjectSettings(dir, ps.copy(waypointLayer = l, waypointField = f))
-                    applyResolvedSettings()
+                withPointLayers(dir) { layers ->
+                    pickLayerThenField("Waypoints", layers, dir, ps.waypointLayer, ps.waypointField) { l, f ->
+                        writeProjectSettings(dir, ps.copy(waypointLayer = l, waypointField = f))
+                        applyResolvedSettings()
+                    }
                 }
             }
             actionLabelRow("Add point", listOf(cfg.addPointLayer, cfg.addPointNameField)
                 .filter { it.isNotBlank() }.joinToString(" \u00b7 ").ifBlank { "choose" }) {
-                pickLayerThenField("Add point", layers, dir, cfg.addPointLayer, cfg.addPointNameField) { l, f ->
-                    writeProjectSettings(dir, ps.copy(addPointLayer = l, addPointField = f))
-                    applyResolvedSettings()
+                withPointLayers(dir) { layers ->
+                    pickLayerThenField("Add point", layers, dir, cfg.addPointLayer, cfg.addPointNameField) { l, f ->
+                        writeProjectSettings(dir, ps.copy(addPointLayer = l, addPointField = f))
+                        applyResolvedSettings()
+                    }
                 }
             }
         } else {
@@ -1877,7 +2317,6 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
             ) { ps, v -> ps.copy(defaultScaleDenominator = v?.toInt()) }
         }
 
-        button("Layer settings\u2026") { showLayerSettings() }
         button("Verify layers\u2026") { verifyLayers() }
         button("Map report\u2026") { showMapReport() }
         button("Prepare layers\u2026") { showPrepareLayers() }
@@ -1899,9 +2338,15 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         section("FLIGHT")
         actionLabelRow("build_FLIGHT_LINE", lastFlightLineName()) { startBuildFlightLine() }
         if (cutArmed) button("Cancel cut") { cancelCut() }
+        
+        // Export flight plan section
+        section("EXPORT")
+        actionLabelRow("Export Flight Plan", "Export to shapefiles and GPX") { exportFlightPlan() }
 
         // Kept so a folder change can close it: a Settings panel naming the old folder
         // while the map draws the new one is the exact disagreement worth removing.
+        // the dismiss callback runs later, so the old page's is detached rather than told it is a rebuild
+        settingsDialog?.setOnDismissListener(null)
         settingsDialog?.dismiss()
         // One scroll container, with a fixed window height. The dialog used to wrap this
         // ScrollView in its own, and on the 1200x2000 tablet the two disagreed about the
@@ -1911,26 +2356,296 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
             isFillViewport = true
             addView(root)
         }
-        settingsDialog = android.app.AlertDialog.Builder(this)
-            .setTitle("Settings")
-            .setView(scroller)
-            .setPositiveButton("Close", null)
-            .create()
+        if (settingsSnapshot == null) settingsSnapshot = takeSettingsSnapshot()
+        val page = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setBackgroundColor(0xFFF5F5F0.toInt())
+            addView(android.widget.TextView(this@MapActivity).apply {
+                text = "Settings"
+                textSize = 20f
+                setTextColor(0xFF10314F.toInt())
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setPadding(pad, pad, pad, pad / 2)
+            }, android.widget.LinearLayout.LayoutParams(-1, -2))
+            addView(scroller, android.widget.LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(android.widget.LinearLayout(this@MapActivity).apply {
+                orientation = android.widget.LinearLayout.HORIZONTAL
+                setPadding(pad, pad / 2, pad, pad / 2)
+                addView(pageCommandButton("DISCARD", 0xFF8B0000.toInt(), 0xFFFFEB3B.toInt(), 0xFF81D4FA.toInt(), thinBorder = true) {
+                    discardSettings()
+                }, android.widget.LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = pad / 2 })
+                addView(pageCommandButton("SAVE & EXIT", 0xFF76FF03.toInt(), 0xFF0D47A1.toInt(), 0xFFFFEB3B.toInt()) {
+                    settingsSnapshot = null
+                    settingsDialog?.dismiss()
+                    toast("Settings saved")
+                }, android.widget.LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = pad / 2 })
+            }, android.widget.LinearLayout.LayoutParams(-1, -2))
+        }
+        applySystemBarPadding(page)
+        settingsDialog = android.app.Dialog(this, android.R.style.Theme_DeviceDefault_Light_NoActionBar_Fullscreen).apply {
+            setContentView(page)
+            setCancelable(false)
+        }
+        // Closed for any other reason (a folder change, an action that needs the screen): the changes stand, as
+        // they did when the page had only CLOSE, and a later DISCARD must not reach back past them.
+        settingsDialog?.setOnDismissListener { settingsSnapshot = null; settingsHidden = false }
         // Come back to where the user was: rebuilding the list after a change used to
         // throw them back to the top of a long screen.
         val keep = settingsScrollY
         val dialog = settingsDialog
         dialog?.setOnShowListener {
-            dialog.window?.setLayout(
-                (resources.displayMetrics.widthPixels * 0.92).toInt(),
-                (resources.displayMetrics.heightPixels * 0.82).toInt(),
-            )
             if (keep > 0) scroller.post { scroller.scrollTo(0, keep) }
         }
         dialog?.show()
     }
 
-    private var settingsDialog: android.app.AlertDialog? = null
+    // ---- export the flight plan ---------------------------------------------
+
+    private class ExportOutcome(
+        val refused: String?,
+        val folderName: String,
+        val outDir: File?,
+        val outcome: FlightPlanExport.Outcome?,
+        val cannotWrite: String?,
+    )
+
+    /** The folder and temporary copy of an export that did not fully arrive, kept so it can be tried again. */
+    private var unfinishedExport: Triple<String, File, List<String>>? = null
+
+    private fun exportFlightPlan() {
+        val dir = mapDir ?: run { toast("Load the project folder first."); return }
+        val plan = flightPlan ?: run { toast("No flight plan assembled yet."); return }
+        val calls = flightPlanCalls ?: run { toast("No flight plan assembled yet."); return }
+        if (exportBusy) { toast("An export is already running."); return }
+        val why = flightPlanFallback
+        if (why == null) {
+            startExport(dir, plan, calls)
+        } else {
+            StyledBuilder(this)
+                .setTitle("Export a straight-line plan?")
+                .setMessage(
+                    "The plan on the map is straight lines only ($why). The exported files would hold those " +
+                        "straight lines, not the flown line.\n\nExport it anyway?",
+                )
+                .setPositiveButton("Export anyway") { _, _ -> startExport(dir, plan, calls) }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+    }
+
+    private fun startExport(dir: SafMapDir, plan: FlightPlan, calls: List<AirCall>) {
+        exportBusy = true
+        ProgressRun.run(this, "Export flight plan", "Checking the air calls...", { report ->
+            doExport(dir, plan, calls, report)
+        }) { result -> onExportFinished(dir, result) }
+    }
+
+    private fun doExport(
+        dir: SafMapDir, plan: FlightPlan, calls: List<AirCall>, report: (String) -> Unit,
+    ): ExportOutcome {
+        val shp = dir.listFiles().firstOrNull {
+            it.endsWith(".shp", true) && it.substringBeforeLast('.').equals(AIR_CALLS_STEM, true)
+        }
+        val prjText = shp?.let { prjFor(dir, it) }
+        val ok = when (val check = FlightPlanExport.checkZone(AIR_CALLS_STEM, prjText, workingZone)) {
+            is FlightPlanExport.ZoneCheck.Refused -> return ExportOutcome(check.reason, "", null, null, null)
+            is FlightPlanExport.ZoneCheck.Ok -> check
+        }
+        report("Preparing the files...")
+        // Written to private storage first (SafMapDir is not a real File), then copied across and checked.
+        val folderName = "flight_plan_export_" + java.text.SimpleDateFormat(
+            "yyyy-MM-dd_HH-mm-ss", java.util.Locale.US,
+        ).format(java.util.Date())
+        val outDir = File(cacheDir, folderName)
+        outDir.mkdirs()
+        val writer = FlightPlanWriter(plan, calls)
+        writer.writeLegs(outDir, "${folderName}_legs", ok.prj)
+        writer.writeCalls(outDir, "${folderName}_calls", ok.prj)
+        writer.writeContinuous(outDir, folderName, ok.prj)
+        FlightPlanWriter.writeFlightPlanGpx(plan, calls, outDir, folderName, ok.prj)
+        return copyExportFiles(dir, folderName, outDir, null, report)
+    }
+
+    /** Copy the prepared files (or only [only]) into the project folder and check each arrived. */
+    private fun copyExportFiles(
+        dir: SafMapDir, folderName: String, outDir: File, only: Set<String>?, report: (String) -> Unit,
+    ): ExportOutcome {
+        val target = dir.subFolder(folderName)
+            ?: return ExportOutcome(null, folderName, outDir, null, "The project folder would not let the app create $folderName.")
+        val items = (outDir.listFiles() ?: emptyArray())
+            .filter { it.isFile && (only == null || it.name in only) }
+            .sortedBy { it.name }
+            .map { f -> FlightPlanExport.Item(f.name) { f.readBytes() } }
+        val outcome = FlightPlanExport.copyAll(items, target) { i, n, name ->
+            report("Writing file $i of $n: $name")
+        }
+        if (outcome.complete && only == null) outDir.deleteRecursively()
+        return ExportOutcome(null, folderName, outDir, outcome, null)
+    }
+
+    private fun onExportFinished(dir: SafMapDir, result: Result<ExportOutcome>) {
+        exportBusy = false
+        val r = result.getOrNull()
+        if (r == null) {
+            showExportDialog(
+                "Export failed",
+                "Something went wrong (${result.exceptionOrNull()?.javaClass?.simpleName ?: "unknown"}). " +
+                    "Nothing is reported as exported.",
+            )
+            return
+        }
+        r.refused?.let { showExportDialog("Export refused", "$it\n\nNothing was written."); return }
+        r.cannotWrite?.let {
+            unfinishedExport = Triple(r.folderName, r.outDir!!, emptyList())
+            showExportDialog("Export NOT done", "$it\n\nThe prepared files are kept on the phone: ${r.outDir.absolutePath}")
+            return
+        }
+        val o = r.outcome ?: return
+        if (o.complete) {
+            unfinishedExport = null
+            showExportDialog(
+                "Flight plan exported",
+                "${o.total} files written to ${r.folderName} in the project folder, and each one was checked there.",
+            )
+            return
+        }
+        val names = o.failed.map { it.name }
+        unfinishedExport = Triple(r.folderName, r.outDir!!, names)
+        StyledBuilder(this)
+            .setTitle("Export NOT complete")
+            .setMessage(
+                "${o.landed.size} of ${o.total} files arrived. These did NOT:\n\n" +
+                    o.failed.joinToString("\n") { "${it.name}: ${it.why}" } +
+                    "\n\nA complete copy is kept on the phone: ${r.outDir.absolutePath}",
+            )
+            .setCancelable(false)
+            .setPositiveButton("Try again") { _, _ -> retryExport(dir) }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun retryExport(dir: SafMapDir) {
+        val (folderName, outDir, names) = unfinishedExport ?: return
+        if (exportBusy) return
+        exportBusy = true
+        ProgressRun.run(this, "Export flight plan", "Trying again...", { report ->
+            if (names.isEmpty()) copyExportFiles(dir, folderName, outDir, null, report)
+            else copyExportFiles(dir, folderName, outDir, names.toSet(), report)
+        }) { result ->
+            val r = result.getOrNull()
+            // a retry of only the missing files is complete when those arrived; the whole set is then there
+            if (r?.outcome?.complete == true && names.isNotEmpty()) {
+                outDir.deleteRecursively()
+                unfinishedExport = null
+                exportBusy = false
+                showExportDialog("Flight plan exported", "The missing files were written to $folderName, and each one was checked there.")
+            } else {
+                onExportFinished(dir, result)
+            }
+        }
+    }
+
+    private fun showExportDialog(title: String, message: String) {
+        StyledBuilder(this)
+            .setTitle(title)
+            .setMessage(message)
+            .setPositiveButton("OK", null)
+            .show()
+    }
+
+    private var settingsDialog: android.app.Dialog? = null
+
+    /**
+     * What the settings were when Settings was opened, so DISCARD can put them back. Each setting is still applied
+     * the moment it is chosen (so a change shows straight away); DISCARD undoes them, SAVE & EXIT keeps them.
+     * The working folder and the one-off actions on the page (build, prepare, heal, cut, export) are not undone.
+     */
+    private class SettingsSnapshot(
+        val dir: SafMapDir?,
+        val projectJson: ByteArray?,
+        val prefs: Map<String, Any?>,
+        val autoZoom: Boolean,
+    )
+
+    private var settingsSnapshot: SettingsSnapshot? = null
+
+    /** Settings is waiting, hidden, behind Layer settings. */
+    private var settingsHidden = false
+
+    private val SNAPSHOT_PREF_KEYS: List<String>
+        get() = listOf(PREF_NAV_MODE, PREF_MAP_UP, PREF_PROJECT_LIMIT, PREF_KEEP_AWAKE, PREF_PINCH, PREF_RECORD_INTO)
+
+    private fun takeSettingsSnapshot(): SettingsSnapshot {
+        val all = getSharedPreferences(PREFS, MODE_PRIVATE).all
+        val dir = mapDir
+        return SettingsSnapshot(
+            dir,
+            dir?.let { runCatching { it.readFile("mirshp.json") }.getOrNull() },
+            SNAPSHOT_PREF_KEYS.associateWith { all[it] },
+            autoZoom,
+        )
+    }
+
+    private fun discardSettings() {
+        val snap = settingsSnapshot
+        settingsSnapshot = null
+        settingsDialog?.dismiss()
+        if (snap == null) return
+        val ed = getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+        for ((k, v) in snap.prefs) {
+            when (v) {
+                null -> ed.remove(k)
+                is String -> ed.putString(k, v)
+                is Boolean -> ed.putBoolean(k, v)
+                is Float -> ed.putFloat(k, v)
+                is Int -> ed.putInt(k, v)
+                is Long -> ed.putLong(k, v)
+            }
+        }
+        ed.apply()
+        val dir = mapDir
+        if (dir != null && dir === snap.dir) {
+            val now = runCatching { dir.readFile("mirshp.json") }.getOrNull()
+            val before = snap.projectJson
+            if (before != null && !before.contentEquals(now ?: ByteArray(0))) {
+                if (!dir.overwriteFile("mirshp.json", before)) toast("Could not restore the project settings")
+                dir.clearCaches()
+                cachedSettings = null
+                runCatching { applyDefaultCrs(dir, readProjectSettings(dir).defaultCrsLayer) }
+                applyResolvedSettings()
+            }
+        }
+        val p = getSharedPreferences(PREFS, MODE_PRIVATE)
+        val mode = NavMode.parse(p.getString(PREF_NAV_MODE, null))
+        if (mode != navMode) applyNavMode(mode)
+        orientation.mode = runCatching { OrientationMode.valueOf(p.getString(PREF_MAP_UP, null) ?: "") }
+            .getOrDefault(OrientationMode.COURSE_UP)
+        orientation.reset()
+        projectLimitM = p.getFloat(PREF_PROJECT_LIMIT, org.gcap.core.nav.NetworkGraph.PROJECT_LIMIT_M.toFloat()).toDouble()
+        mapView.pinchEnabled = pinchChosen()
+        if (autoZoom != snap.autoZoom) { autoZoom = snap.autoZoom; app.setAutoZoomEnabled(autoZoom) }
+        applyKeepAwake()
+        relayout()
+        toast("Settings changes discarded")
+    }
+
+    /** A page's bottom-row command: bold text on its own colour with a border, so it reads as a button. */
+    private fun pageCommandButton(
+        label: String, fill: Int, textColor: Int, border: Int, thinBorder: Boolean = false, onTap: () -> Unit,
+    ) = android.widget.Button(this).apply {
+        text = label
+        isAllCaps = false
+        textSize = 16f
+        typeface = android.graphics.Typeface.DEFAULT_BOLD
+        setTextColor(textColor)
+        backgroundTintList = null
+        background = android.graphics.drawable.GradientDrawable().apply {
+            setColor(fill)
+            setStroke(((if (thinBorder) 1.5f else 3f) * density).toInt().coerceAtLeast(2), border)
+            cornerRadius = 4 * density
+        }
+        setOnClickListener { onTap() }
+    }
 
     /** Vertical position of the Settings list, kept across a rebuild. */
     private var settingsScrollY = 0
@@ -1968,6 +2683,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
      * and stopping it use the ordinary main-page buttons, which carry no risk of their own.
      */
     private var lineSession: org.forestnav.app.map.LineEditSession? = null
+        set(v) { val changed = (field == null) != (v == null); field = v; if (changed) refreshCommands() }
 
     /**
      * The layer settings page: which layers exist, and whether each is drawn.
@@ -1988,66 +2704,255 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
     private var layerDraftDir: SafMapDir? = null
     private var layerDraftDirty = false
 
+    private class LayerSettingsRead(
+        val rows: MutableList<org.forestnav.app.map.LayerStyle.LayerSpec>,
+        val rasterStems: List<String>,
+        val basemap: String,
+        val rasters: List<RasterEntry>,
+    )
+
+    /** Rasters in the folder and the basemap chosen, read once when Layer settings opens. */
+    private var layerRasterStems: List<String> = emptyList()
+    private var layerBasemap: String = ""
+
     private fun showLayerSettings() {
-        val dir = mapDir ?: run { toast("Pick a folder first"); return }
-        val rows = loadLayerRows(dir)
-        if (rows.isEmpty()) { toast("No shapefiles in this folder"); return }
-        layerDraft = rows
-        layerDraftDir = dir
-        layerDraftDirty = false
-        showLayerList()
+        val dir = mapDir ?: run { toast("Pick a folder first"); returnToSettings(); return }
+        // Reading the layer list, the settings file and every raster's header goes through the folder one file at a
+        // time; it runs behind a box, and the list below is then drawn from what was read, touching no file.
+        ProgressRun.run(this, "Layer settings", "Reading the layer list…", { report ->
+            val rows = loadLayerRows(dir)
+            val stems = rasterStems(dir)
+            val basemap = readProjectSettings(dir).basemapRaster
+            // Layer settings can be reached before the map has finished probing rasters,
+            // so make sure the ON/OFF marks mean something rather than all reading "off".
+            val entries = if (probeEntries.isNotEmpty() || stems.isEmpty()) probeEntries else {
+                report("Looking at ${stems.size} raster(s)…")
+                probeRaster(dir, basemap, keepOpen = false).entries
+            }
+            LayerSettingsRead(rows, stems, basemap, entries)
+        }) { result ->
+            val read = result.getOrNull()
+            if (read == null) {
+                toast("Could not read the layer settings: ${result.exceptionOrNull()?.javaClass?.simpleName ?: "unknown problem"}")
+                returnToSettings()
+                return@run
+            }
+            if (read.rows.isEmpty()) { toast("No shapefiles in this folder"); returnToSettings(); return@run }
+            layerDraft = read.rows
+            layerDraftDir = dir
+            layerDraftDirty = false
+            layerRasterStems = read.rasterStems
+            layerBasemap = read.basemap
+            probeEntries = read.rasters
+            showLayerList()
+        }
     }
 
-    /** The list of layers. Shown again after every edit, so the screen never closes by itself. */
+    /** The open Layer settings page, so an edit can redraw it in place. */
+    private var layerListDialog: android.app.Dialog? = null
+
+    /**
+     * The layer table, full screen, one row per layer: ON/OFF, name (opens the layer), its colour, move up, move down.
+     * Turning a layer off keeps its symbol, colour and labels, so it comes back as it was.
+     */
     private fun showLayerList() {
         val dir = layerDraftDir ?: return
         val rows = layerDraft ?: return
-        // Layer settings can be reached before the map has finished probing rasters,
-        // so make sure the ON/OFF marks mean something rather than all reading "off".
-        if (probeEntries.isEmpty()) {
-            Thread {
-                val p = probeRaster(dir, readProjectSettings(dir).basemapRaster)
-                runOnUiThread { probeEntries = p.entries }
-            }.start()
+        val rasterStems = layerRasterStems
+        val d = density
+        val pad = (8 * d).toInt()
+        val rowH = (44 * d).toInt()
+
+        fun face(fill: Int, border: Int, widthDp: Float = 2f) = android.graphics.drawable.GradientDrawable().apply {
+            setColor(fill)
+            setStroke((widthDp * d).toInt().coerceAtLeast(2), border)
         }
-        val labels = rows.map {
-            "${if (it.visible) "ON " else "off"}  ${it.name}" +
-                (if (it.colorRaw.isNotBlank()) "  ${it.colorRaw}" else "") +
-                (if (it.symbolRaw.isNotBlank()) "  ${it.symbolRaw}" else "")
-        } + rasterStems(dir).map { stem ->
-            val chosen = readProjectSettings(dir).basemapRaster.equals(stem, true)
-            val canDraw = probeEntries.any { it.stem.equals(stem, true) && it.renderable }
-            (if (chosen) "ON " else "off") + "  $stem" +
-                (if (canDraw) "  (raster)" else "  (cannot be drawn)")
-        }
-        val labelsTyped = labels.toTypedArray()
-        val title = "Layer settings" + if (layerDraftDirty) " (unsaved changes)" else ""
-        android.app.AlertDialog.Builder(this)
-            .setTitle(title)
-            .setItems(labelsTyped) { _, which ->
-                if (which < rows.size) editOneLayer(dir, rows, which)
-                else toggleRaster(dir, rasterStems(dir)[which - rows.size])
+        fun cellButton(label: String, textColor: Int, bg: android.graphics.drawable.Drawable, onTap: (() -> Unit)?) =
+            android.widget.Button(this).apply {
+                text = label
+                isAllCaps = false
+                textSize = 16f
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                setTextColor(textColor)
+                backgroundTintList = null
+                background = bg
+                minHeight = 0; minimumHeight = 0; minWidth = 0; minimumWidth = 0
+                setPadding(2, 0, 2, 0)
+                if (onTap == null) isEnabled = false else setOnClickListener { onTap() }
             }
-            .setPositiveButton("Save & exit") { _, _ ->
+        fun onOff(on: Boolean, onTap: () -> Unit) =
+            if (on) cellButton("ON", 0xFF000000.toInt(), face(0xFF76FF03.toInt(), 0xFF1565C0.toInt()), onTap)
+            else cellButton("OFF", 0xFFFFF59D.toInt(), face(0xFF8B0000.toInt(), 0xFF81D4FA.toInt()), onTap)
+
+        val table = android.widget.LinearLayout(this).apply { orientation = android.widget.LinearLayout.VERTICAL }
+        fun addRow(cells: List<Pair<android.view.View, Float>>) {
+            table.addView(android.widget.LinearLayout(this).apply {
+                orientation = android.widget.LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                for ((v, w) in cells) addView(v, android.widget.LinearLayout.LayoutParams(0, rowH, w).apply {
+                    setMargins((2 * d).toInt(), (2 * d).toInt(), (2 * d).toInt(), (2 * d).toInt())
+                })
+            })
+        }
+        fun header(t: String) = android.widget.TextView(this).apply {
+            text = t; textSize = 13f; gravity = android.view.Gravity.CENTER; maxLines = 1
+            setTextColor(0xFF10314F.toInt()); setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+        val wOn = 1.3f; val wName = 3.8f; val wCol = 1.1f; val wMove = 1f
+        table.addView(android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.HORIZONTAL
+            for ((t, w) in listOf("On/off" to wOn, "Layer" to wName, "Colour" to wCol, "Up" to wMove, "Down" to wMove)) {
+                addView(header(t), android.widget.LinearLayout.LayoutParams(0, -2, w))
+            }
+        })
+
+        fun move(i: Int, by: Int) {
+            val j = i + by
+            if (j < 0 || j >= rows.size) return
+            val t = rows[i]; rows[i] = rows[j]; rows[j] = t
+            layerDraftDirty = true
+            showLayerList()
+        }
+
+        rows.forEachIndexed { i, spec ->
+            val name = cellButton(spec.name, 0xFF000000.toInt(), face(0xFFFFFFFF.toInt(), 0xFF9E9E9E.toInt(), 1f)) {
+                editOneLayer(dir, rows, i)
+            }.apply {
+                gravity = android.view.Gravity.CENTER_VERTICAL or android.view.Gravity.START
+                typeface = android.graphics.Typeface.DEFAULT
+                setPadding(pad, 0, pad, 0)
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            }
+            val colour = android.view.View(this).apply {
+                background = face(
+                    spec.colorRaw.takeIf { it.isNotBlank() }?.let { org.forestnav.app.map.LayerStyle.borderOf(it) }
+                        ?: org.forestnav.app.map.LayerStyle.defaultColorFor(spec.name),
+                    0xFF424242.toInt(), 1f,
+                )
+            }
+            val colourCell = android.widget.FrameLayout(this).apply {
+                addView(colour, android.widget.FrameLayout.LayoutParams((14 * d).toInt(), rowH - (12 * d).toInt(), android.view.Gravity.CENTER))
+            }
+            addRow(listOf(
+                onOff(spec.visible) {
+                    rows[i] = spec.copy(visible = !spec.visible)
+                    layerDraftDirty = true
+                    showLayerList()
+                } to wOn,
+                name to wName,
+                colourCell to wCol,
+                cellButton("\u25B2", 0xFFD32F2F.toInt(), face(0xFFB3E5FC.toInt(), 0xFF1565C0.toInt(), 1f),
+                    if (i > 0) ({ move(i, -1) }) else null).apply { if (i == 0) alpha = 0.35f } to wMove,
+                cellButton("\u25BC", 0xFF0D47A1.toInt(), face(0xFFFFF9C4.toInt(), 0xFF2E7D32.toInt()),
+                    if (i < rows.size - 1) ({ move(i, 1) }) else null).apply { if (i == rows.size - 1) alpha = 0.35f } to wMove,
+            ))
+        }
+        for (stem in rasterStems) {
+            val chosen = layerBasemap.equals(stem, true)
+            val canDraw = probeEntries.any { it.stem.equals(stem, true) && it.renderable }
+            val name = cellButton(
+                "$stem  " + if (canDraw) "(raster)" else "(cannot be drawn)",
+                0xFF000000.toInt(), face(0xFFFFFFFF.toInt(), 0xFF9E9E9E.toInt(), 1f),
+            ) { showRasterInfo(dir, stem) }.apply {
+                gravity = android.view.Gravity.CENTER_VERTICAL or android.view.Gravity.START
+                typeface = android.graphics.Typeface.DEFAULT
+                setPadding(pad, 0, pad, 0)
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            }
+            addRow(listOf(
+                onOff(chosen) { toggleRaster(dir, stem) } to wOn,
+                name to wName,
+                android.view.View(this) to wCol,
+                android.view.View(this) to wMove,
+                android.view.View(this) to wMove,
+            ))
+        }
+
+        val title = android.widget.TextView(this).apply {
+            text = "Layer settings" + if (layerDraftDirty) " (unsaved changes)" else ""
+            textSize = 20f
+            setTextColor(0xFF10314F.toInt())
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(pad, pad, pad, pad)
+        }
+        val bottom = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.HORIZONTAL
+            setPadding(pad, pad / 2, pad, pad / 2)
+            addView(pageCommandButton("EXIT", 0xFFD32F2F.toInt(), 0xFFFFEB3B.toInt(), 0xFF1565C0.toInt()) {
+                layerListDialog?.dismiss()
+                layerListDialog = null
+                exitLayerSettings()
+            }, android.widget.LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = pad / 2 })
+            addView(pageCommandButton("SAVE & EXIT", 0xFF76FF03.toInt(), 0xFF000000.toInt(), 0xFF0D47A1.toInt()) {
+                layerListDialog?.dismiss()
+                layerListDialog = null
                 saveLayerRows(dir, rows)
                 layerDraft = null
                 layerDraftDirty = false
-            }
-            .setNegativeButton("Exit") { _, _ -> exitLayerSettings() }
-            .setCancelable(false)
-            .show()
+                returnToSettings()
+            }, android.widget.LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = pad / 2 })
+        }
+        val scroll = android.widget.ScrollView(this).apply {
+            addView(table)
+            setPadding(pad / 2, 0, pad / 2, 0)
+        }
+        val keepY = (layerListDialog?.findViewById<android.view.View>(android.R.id.content) as? android.view.ViewGroup)
+            ?.let { findScroller(it)?.scrollY } ?: 0
+        val page = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setBackgroundColor(0xFFF5F5F0.toInt())
+            addView(title, android.widget.LinearLayout.LayoutParams(-1, -2))
+            addView(scroll, android.widget.LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(bottom, android.widget.LinearLayout.LayoutParams(-1, -2))
+        }
+        applySystemBarPadding(page)
+        layerListDialog?.dismiss()
+        layerListDialog = android.app.Dialog(this, android.R.style.Theme_DeviceDefault_Light_NoActionBar_Fullscreen).apply {
+            setContentView(page)
+            setCancelable(false)
+            show()
+        }
+        if (keepY > 0) scroll.post { scroll.scrollTo(0, keepY) }
+    }
+
+    /** Layer settings is opened from Settings, which waits hidden behind it. */
+    private fun returnToSettings() {
+        if (!settingsHidden) return
+        settingsHidden = false
+        // a hidden dialog still reports isShowing; show() makes it visible again
+        settingsDialog?.show()
+    }
+
+    private fun findScroller(v: android.view.View): android.widget.ScrollView? {
+        if (v is android.widget.ScrollView) return v
+        if (v is android.view.ViewGroup) for (i in 0 until v.childCount) findScroller(v.getChildAt(i))?.let { return it }
+        return null
+    }
+
+    /** A full-screen page drawn edge to edge keeps its buttons clear of the status and navigation bars. */
+    private fun applySystemBarPadding(v: android.view.View) {
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(v) { view, insets ->
+            val sys = insets.getInsets(
+                androidx.core.view.WindowInsetsCompat.Type.systemBars() or androidx.core.view.WindowInsetsCompat.Type.displayCutout(),
+            )
+            view.setPadding(sys.left, sys.top, sys.right, sys.bottom)
+            insets
+        }
     }
 
     /** Leave without saving. Asks first when there is something to lose. */
     private fun exitLayerSettings() {
         if (!layerDraftDirty) {
             layerDraft = null
+            returnToSettings()
             return
         }
         android.app.AlertDialog.Builder(this)
             .setTitle("Discard changes?")
             .setMessage("The layer changes have not been saved.")
-            .setPositiveButton("Discard") { _, _ -> layerDraft = null; layerDraftDirty = false }
+            .setPositiveButton("Discard") { _, _ -> layerDraft = null; layerDraftDirty = false; returnToSettings() }
             .setNegativeButton("Keep editing") { _, _ -> showLayerList() }
             .setCancelable(false)
             .show()
@@ -2069,53 +2974,69 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
      * the other rather than adding a second.
      */
     private fun toggleRaster(dir: SafMapDir, stem: String) {
-        val ps = readProjectSettings(dir)
-        val on = if (ps.basemapRaster.equals(stem, true)) "" else stem
-        writeProjectSettings(dir, ps.copy(basemapRaster = on))
-        layerDraftDirty = false
-        showLayerList()
-        applyBasemapChoice(dir)
-        toast(if (on.isBlank()) "Basemap off" else "Basemap: $on")
-    }
-
-    /** Point the map at the basemap the project settings name, or at none. */
-    private fun applyBasemapChoice(dir: SafMapDir) {
-        val wanted = readProjectSettings(dir).basemapRaster
-        val p = probeRaster(dir, wanted)
-        probeEntries = p.entries
-        if (wanted.isNotBlank() && p.name == null) {
-            toast("$wanted cannot be drawn, so no basemap is shown")
+        // Opening the raster to see whether it can be drawn is a read through the folder, so it happens behind a box.
+        ProgressRun.run(this, "Basemap", "Opening $stem…", { _ ->
+            val ps = readProjectSettings(dir)
+            val on = if (ps.basemapRaster.equals(stem, true)) "" else stem
+            writeProjectSettings(dir, ps.copy(basemapRaster = on))
+            Pair(on, probeRaster(dir, on))
+        }) { result ->
+            val done = result.getOrNull()
+            if (done == null) {
+                toast("Could not change the basemap: ${result.exceptionOrNull()?.javaClass?.simpleName ?: "unknown problem"}")
+                showLayerList()
+                return@run
+            }
+            val (on, probe) = done
+            layerBasemap = on
+            layerDraftDirty = false
+            probeEntries = probe.entries
+            if (on.isNotBlank() && probe.name == null) {
+                toast("$on cannot be drawn, so no basemap is shown")
+            } else {
+                toast(if (on.isBlank()) "Basemap off" else "Basemap: $on")
+            }
+            applyRasterProbe(probe)
+            showLayerList()
         }
-        applyRasterProbe(p)
     }
 
     /** Say what the app can do with a basemap raster, instead of leaving it unlisted. */
     private fun showRasterInfo(dir: SafMapDir, stem: String) {
-        val file = dir.listFiles().firstOrNull {
-            it.substringBeforeLast('.').equals(stem, true) &&
-                org.forestnav.app.map.ScaleLayerPolicy.isUnsupportedRaster(it)
-        } ?: return
-        val size = dir.sizeOf(file)
-        Thread {
+        ProgressRun.run(this, stem, "Looking at the raster…", { _ ->
+            val file = dir.listFiles().firstOrNull {
+                it.substringBeforeLast('.').equals(stem, true) &&
+                    org.forestnav.app.map.ScaleLayerPolicy.isUnsupportedRaster(it)
+            } ?: return@run null
+            val size = dir.sizeOf(file)
             val pfd = dir.openRandomAccess(file)
-            val info = if (pfd == null || size == null) "could not be opened" else {
+            val info = if (pfd == null || size == null) {
+                pfd?.close()
+                "could not be opened"
+            } else {
                 val bytes = org.forestnav.app.map.PfdByteSource(pfd, size)
-                val g = org.gcap.core.raster.GeoTiff.open(bytes, org.forestnav.app.map.AndroidJpegDecoder())
-                when {
-                    g == null -> "not a TIFF this app can read"
-                    !g.georeferenced -> "no georeferencing, so it cannot be placed on the map"
-                    g.unsupported() != null -> g.unsupported()!!.reason
-                    else -> "supported, ${g.width} x ${g.height}, compression ${g.compression}"
+                // opened to be looked at and no more, so it is closed whatever the look finds
+                try {
+                    val g = org.gcap.core.raster.GeoTiff.open(bytes, org.forestnav.app.map.AndroidJpegDecoder())
+                    when {
+                        g == null -> "not a TIFF this app can read"
+                        !g.georeferenced -> "no georeferencing, so it cannot be placed on the map"
+                        g.unsupported() != null -> g.unsupported()!!.reason
+                        else -> "supported, ${g.width} x ${g.height}, compression ${g.compression}"
+                    }
+                } finally {
+                    bytes.close()
                 }
             }
-            runOnUiThread {
-                android.app.AlertDialog.Builder(this)
-                    .setTitle(stem)
-                    .setMessage("$file\n${size?.let { "${it / 1024 / 1024} MB" } ?: ""}\n$info")
-                    .setPositiveButton("Close", null)
-                    .show()
-            }
-        }.start()
+            "$file\n${size?.let { "${it / 1024 / 1024} MB" } ?: ""}\n$info"
+        }) { result ->
+            val text = result.getOrNull() ?: return@run
+            android.app.AlertDialog.Builder(this)
+                .setTitle(stem)
+                .setMessage(text)
+                .setPositiveButton("Close", null)
+                .show()
+        }
     }
 
     /**
@@ -2159,19 +3080,25 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
     }
 
     private fun saveLayerRows(dir: SafMapDir, rows: List<org.forestnav.app.map.LayerStyle.LayerSpec>) {
-        val existing = dir.readFile("mirshp.json")?.toString(Charsets.UTF_8)
-        val text = org.forestnav.app.map.LayerStyle.docWithLayers(existing, rows)
-        val bytes = text.toByteArray(Charsets.UTF_8)
-        if (!(dir.overwriteFile("mirshp.json", bytes) || dir.createFile("mirshp.json", bytes))) {
-            toast("Could not save mirshp.json")
-            return
-        }
-        dir.clearCaches()
-        toast("Layer settings saved")
-        // startMap() ignores a map that is already open, so restart it to pick up the styles.
-        if (mapStarted) {
-            closeMap()
-            startMap()
+        val snapshot = rows.toList()
+        ProgressRun.run(this, "Layer settings", "Saving the layer settings…", { _ ->
+            val existing = dir.readFile("mirshp.json")?.toString(Charsets.UTF_8)
+            val text = org.forestnav.app.map.LayerStyle.docWithLayers(existing, snapshot)
+            val bytes = text.toByteArray(Charsets.UTF_8)
+            val ok = dir.overwriteFile("mirshp.json", bytes) || dir.createFile("mirshp.json", bytes)
+            if (ok) dir.clearCaches()
+            ok
+        }) { result ->
+            if (result.getOrNull() != true) {
+                toast("Could not save mirshp.json")
+                return@run
+            }
+            toast("Layer settings saved")
+            // startMap() ignores a map that is already open, so restart it to pick up the styles.
+            if (mapStarted) {
+                closeMap()
+                startMap()
+            }
         }
     }
 
@@ -2188,47 +3115,102 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         index: Int,
     ) {
         val spec = rows[index]
-        val content = android.widget.LinearLayout(this).apply {
-            orientation = android.widget.LinearLayout.VERTICAL
-            setPadding(16, 16, 16, 16)
-        }
-        val kind = run {
-            val shp = dir.listFiles().firstOrNull {
+        // The layer's own header and its table of fields are read to build the controls; that read goes through the
+        // folder, so it runs first and the dialog is built from the answer.
+        ProgressRun.run(this, spec.name, "Reading ${spec.name}…", { _ ->
+            val files = dir.listFiles()
+            val shp = files.firstOrNull {
                 it.substringBeforeLast('.').equals(spec.name, true) && it.endsWith(".shp", true)
-            } ?: return@run MapCanvasView.MapLayer.Kind.POINT
-            val head = runCatching { dir.readHeader(shp, 100) }.getOrNull()
-            val info = head?.let { runCatching { org.gcap.core.ShpFormat.shpHeader(it) }.getOrNull() }
-            org.forestnav.app.map.LayerStyle.kindFor(info?.shapeType)
-        }
-        val editor = LayerRowEditor(spec, dir, kind)
-        content.addView(android.widget.TextView(this).apply { text = spec.name; textSize = 17f })
-        content.addView(editor.controls())
-        val scroll = android.widget.ScrollView(this).apply { addView(content) }
-        android.app.AlertDialog.Builder(this)
-            .setTitle("Layer: ${spec.name}")
-            .setView(scroll)
-            .setPositiveButton("Apply") { _, _ ->
-                rows[index] = editor.toSpec()
+            }
+            val kind = if (shp == null) MapCanvasView.MapLayer.Kind.POINT else {
+                val head = runCatching { dir.readHeader(shp, 100) }.getOrNull()
+                val info = head?.let { runCatching { org.gcap.core.ShpFormat.shpHeader(it) }.getOrNull() }
+                org.forestnav.app.map.LayerStyle.kindFor(info?.shapeType)
+            }
+            val dbf = files.firstOrNull {
+                it.substringBeforeLast('.').equals(spec.name, true) && it.endsWith(".dbf", true)
+            }
+            val bytes = dbf?.let { dir.readFile(it) }
+            val fields = if (bytes == null) emptyList() else runCatching {
+                org.gcap.core.PointStore.existingFields(bytes).map { it.first }
+            }.getOrDefault(emptyList())
+            Pair(kind, listOf("") + fields)
+        }) { result ->
+            val read = result.getOrNull()
+            if (read == null) {
+                toast("Could not read ${spec.name}: ${result.exceptionOrNull()?.javaClass?.simpleName ?: "unknown problem"}")
+                showLayerList()
+                return@run
+            }
+            val (kind, labelChoices) = read
+            val content = android.widget.LinearLayout(this).apply {
+                orientation = android.widget.LinearLayout.VERTICAL
+                setPadding(16, 16, 16, 16)
+            }
+            val editor = LayerRowEditor(spec, kind, labelChoices)
+            content.addView(android.widget.TextView(this).apply { text = spec.name; textSize = 17f })
+            content.addView(editor.controls())
+            val gap = (4 * density).toInt()
+            // Where the layer now sits; MOVE UP and MOVE DOWN shift it in the table without closing this menu.
+            var at = index
+            val position = android.widget.TextView(this).apply { textSize = 13f; setPadding(0, gap, 0, 0) }
+            fun showPosition() { position.text = "Position ${at + 1} of ${rows.size} in the layer table" }
+            fun moveBy(by: Int) {
+                val to = at + by
+                if (to < 0 || to >= rows.size) { toast(if (by < 0) "Already at the top" else "Already at the bottom"); return }
+                val t = rows[at]; rows[at] = rows[to]; rows[to] = t
+                at = to
                 layerDraftDirty = true
-                showLayerList()
+                showPosition()
             }
-            .setNeutralButton("Move up") { _, _ ->
-                if (index > 0) {
-                    val t = rows[index]; rows[index] = rows[index - 1]; rows[index - 1] = t
-                    layerDraftDirty = true
-                }
-                showLayerList()
+            showPosition()
+            content.addView(android.widget.LinearLayout(this).apply {
+                orientation = android.widget.LinearLayout.HORIZONTAL
+                setPadding(0, gap * 2, 0, 0)
+                addView(pageCommandButton("MOVE UP", 0xFFB3E5FC.toInt(), 0xFFD32F2F.toInt(), 0xFF1565C0.toInt()) { moveBy(-1) },
+                    android.widget.LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = gap })
+                addView(pageCommandButton("MOVE DOWN", 0xFFFFF9C4.toInt(), 0xFF0D47A1.toInt(), 0xFF2E7D32.toInt()) { moveBy(1) },
+                    android.widget.LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = gap })
+            })
+            content.addView(position)
+            val scroll = android.widget.ScrollView(this).apply { addView(content) }
+            val dialog = android.app.AlertDialog.Builder(this)
+                .setTitle("Layer: ${spec.name}")
+                .setCancelable(false)
+                .create()
+            val body = android.widget.LinearLayout(this).apply {
+                orientation = android.widget.LinearLayout.VERTICAL
+                addView(scroll, android.widget.LinearLayout.LayoutParams(-1, 0, 1f))
+                addView(android.widget.LinearLayout(this@MapActivity).apply {
+                    orientation = android.widget.LinearLayout.HORIZONTAL
+                    setPadding(gap * 4, gap * 2, gap * 4, gap * 2)
+                    addView(pageCommandButton("BACK", 0xFFD32F2F.toInt(), 0xFFFFEB3B.toInt(), 0xFF1565C0.toInt()) {
+                        dialog.dismiss()
+                        showLayerList()
+                    }, android.widget.LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = gap })
+                    addView(pageCommandButton("APPLY", 0xFF76FF03.toInt(), 0xFF000000.toInt(), 0xFF0D47A1.toInt()) {
+                        rows[at] = editor.toSpec()
+                        layerDraftDirty = true
+                        dialog.dismiss()
+                        showLayerList()
+                    }, android.widget.LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = gap })
+                }, android.widget.LinearLayout.LayoutParams(-1, -2))
             }
-            .setNegativeButton("Back") { _, _ -> showLayerList() }
-            .setCancelable(false)
-            .show()
+            dialog.setView(body)
+            dialog.show()
+            // the scroll area takes what the buttons leave; without a window height it collapsed to nothing
+            dialog.window?.setLayout(
+                (resources.displayMetrics.widthPixels * 0.96).toInt(),
+                (resources.displayMetrics.heightPixels * 0.9).toInt(),
+            )
+        }
     }
 
     /** One layer's controls on the Layer settings screen. */
     private inner class LayerRowEditor(
         private val spec: org.forestnav.app.map.LayerStyle.LayerSpec,
-        private val dir: SafMapDir,
         private val kind: MapCanvasView.MapLayer.Kind,
+        private val labelChoices: List<String>,
     ) {
         private val show = android.widget.CheckBox(this@MapActivity).apply { text = "Show"; isChecked = spec.visible }
         private val edit = android.widget.CheckBox(this@MapActivity).apply { text = "Editable"; isChecked = spec.editable }
@@ -2243,18 +3225,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
             inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
         }
         // Label field is chosen from the layer's own DBF, not typed: guessing a field name
-        // and getting it wrong silently draws no labels at all.
-        private val labelChoices: List<String> = run {
-            val stem = spec.name
-            val dbf = dir.listFiles().firstOrNull {
-                it.substringBeforeLast('.').equals(stem, true) && it.endsWith(".dbf", true)
-            }
-            val bytes = dbf?.let { dir.readFile(it) }
-            val fields = if (bytes == null) emptyList() else runCatching {
-                org.gcap.core.PointStore.existingFields(bytes).map { it.first }
-            }.getOrDefault(emptyList())
-            listOf("") + fields
-        }
+        // and getting it wrong silently draws no labels at all. The fields arrive already read.
         private var chosenLabel: String = spec.labelField.orEmpty().let {
             if (it.isNotEmpty() && labelChoices.none { f -> f == it }) labelChoices.firstOrNull() ?: "" else it
         }
@@ -2288,14 +3259,6 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
                 orientation = android.widget.LinearLayout.VERTICAL
                 setPadding(0, (6 * density).toInt(), 0, (2 * density).toInt())
             }
-            val row = android.widget.LinearLayout(this@MapActivity).apply {
-                orientation = android.widget.LinearLayout.HORIZONTAL
-                gravity = android.view.Gravity.CENTER_VERTICAL
-            }
-            row.layoutParams = android.widget.LinearLayout.LayoutParams(
-                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
-                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
-            )
             wrap.addView(android.widget.TextView(this@MapActivity).apply {
                 text = "Colour"
                 textSize = 14f
@@ -2304,36 +3267,49 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
                 textSize = 12f
             }
             val names = org.forestnav.app.map.LayerStyle.colourNames()
-            for (name in names) {
-                val b = android.widget.Button(this@MapActivity)
-                val size = (26 * density).toInt().coerceAtLeast(26)
-                b.layoutParams = android.widget.LinearLayout.LayoutParams(
-                    size + (6 * density).toInt(), size,
-                ).apply { marginEnd = (4 * density).toInt() }
-                b.background = org.forestnav.app.map.LayerStyle.swatchDrawable(
-                    org.forestnav.app.map.LayerStyle.colorOf(name),
-                    isSelected = name.equals(chosen, true),
-                )
-                b.setOnClickListener {
-                    // tapping the colour already set clears it, so a layer can go back
-                    // to whatever the app would choose by itself
-                    selected = if (name.equals(selected, true)) "" else name
-                    caption.text = captionFor(selected)
-                    for (child in row.children()) {
-                        val idx = row.indexOfChild(child)
-                        val nm = names.getOrNull(idx)
-                        child.background = org.forestnav.app.map.LayerStyle.swatchDrawable(
-                            org.forestnav.app.map.LayerStyle.colorOf(nm ?: ""),
-                            isSelected = nm.equals(selected, true),
-                        )
-                    }
+            // Two rows sharing the width: in one row the last swatches ran off the side of a phone.
+            val perRow = (names.size + 1) / 2
+            val swatches = ArrayList<Pair<String, android.view.View>>()
+            val size = (30 * density).toInt().coerceAtLeast(30)
+            for (chunk in names.chunked(perRow)) {
+                val row = android.widget.LinearLayout(this@MapActivity).apply {
+                    orientation = android.widget.LinearLayout.HORIZONTAL
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                    setPadding(0, (2 * density).toInt(), 0, (2 * density).toInt())
                 }
-                row.addView(b)
+                for (name in chunk) {
+                    val b = android.widget.Button(this@MapActivity)
+                    b.minWidth = 0; b.minimumWidth = 0; b.minHeight = 0; b.minimumHeight = 0
+                    b.contentDescription = name
+                    b.background = org.forestnav.app.map.LayerStyle.swatchDrawable(
+                        org.forestnav.app.map.LayerStyle.colorOf(name),
+                        isSelected = name.equals(chosen, true),
+                    )
+                    b.setOnClickListener {
+                        // tapping the colour already set clears it, so a layer can go back
+                        // to whatever the app would choose by itself
+                        selected = if (name.equals(selected, true)) "" else name
+                        caption.text = captionFor(selected)
+                        for ((nm, v) in swatches) {
+                            v.background = org.forestnav.app.map.LayerStyle.swatchDrawable(
+                                org.forestnav.app.map.LayerStyle.colorOf(nm),
+                                isSelected = nm.equals(selected, true),
+                            )
+                        }
+                    }
+                    swatches.add(name to b)
+                    row.addView(b, android.widget.LinearLayout.LayoutParams(0, size, 1f).apply {
+                        marginEnd = (4 * density).toInt()
+                    })
+                }
+                // a short last row keeps the same swatch width as the first
+                repeat(perRow - chunk.size) {
+                    row.addView(android.view.View(this@MapActivity), android.widget.LinearLayout.LayoutParams(0, size, 1f).apply {
+                        marginEnd = (4 * density).toInt()
+                    })
+                }
+                wrap.addView(row, android.widget.LinearLayout.LayoutParams(-1, -2))
             }
-            wrap.addView(android.widget.ScrollView(this@MapActivity).apply {
-                isHorizontalScrollBarEnabled = false
-                addView(row)
-            })
             caption.text = captionFor(selected)
             wrap.addView(caption)
             return wrap
@@ -2341,12 +3317,6 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
 
         private fun captionFor(value: String): String =
             if (value.isBlank()) "default" else value
-
-        private fun android.view.ViewGroup.children(): List<android.view.View> {
-            val out = ArrayList<android.view.View>()
-            for (i in 0 until childCount) out.add(getChildAt(i))
-            return out
-        }
     }
 
     private fun spinnerOf(options: List<String>, current: String): android.widget.Spinner =
@@ -2466,7 +3436,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
                 android.text.InputType.TYPE_CLASS_NUMBER
             }
         }
-        android.app.AlertDialog.Builder(this)
+        StyledBuilder(this)
             .setTitle(title)
             .setMessage(hint)
             .setView(input)
@@ -2502,7 +3472,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
             inputType = android.text.InputType.TYPE_CLASS_NUMBER
             setText(projectLimitM.toInt().toString())
         }
-        android.app.AlertDialog.Builder(this)
+        StyledBuilder(this)
             .setTitle("Waypoint projection limit")
             .setMessage(
                 "A waypoint within this distance of the chosen network is delivered on the " +
@@ -2528,7 +3498,9 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
     private fun applyNavMode(mode: NavMode) {
         val state = nav.setMode(mode)
         navMode = mode                        // rebuilds the grid with the new labels
+        if (navigating) endNavigationOnMap()
         applyModeVisibility()
+        applyModeNetwork()
         applyNavState(state)
         // remembered, so the choice survives leaving and reopening the app
         runCatching {
@@ -2537,15 +3509,50 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         }
     }
 
+    /**
+     * The network a mode starts on: none on foot (Navigate goes straight), ACCESS in a vehicle. Changing mode used to
+     * leave whatever the old mode had selected, so a walker could be routed along a road network picked while driving.
+     */
+    private fun applyModeNetwork() {
+        if (navMode == NavMode.TRAIL) {
+            if (selectedNetworkStem != null) {
+                selectedNetworkStem = null
+                wantedNetworkStem = null
+                navRouter = null
+                routeJobs.cancel()
+                clearRouteBusy()
+                updateNetworkReport()
+            }
+            return
+        }
+        val dir = mapDir ?: return
+        if (!mapStarted) return
+        val want = defaultNetworkStem()
+        if (want == null) {
+            // Nothing for this mode (a helicopter with no flight path network built): go straight rather than keep
+            // the road network the last mode chose, which routed the helicopter along the access roads.
+            if (selectedNetworkStem != null || wantedNetworkStem != null) {
+                selectedNetworkStem = null
+                wantedNetworkStem = null
+                navRouter = null
+                routeJobs.cancel()
+                clearRouteBusy()
+                updateNetworkReport()
+            }
+            return
+        }
+        if (selectedNetworkStem != want) requestNetwork(dir, want, quiet = true)
+    }
+
     /** Layers the current mode shows: the saved or default choice, plus the air layers in AIR. */
     private fun applyModeVisibility() {
         for (l in mapView.layers) {
-            l.visible = l.baseVisible || (navMode == NavMode.AIR &&
+            l.visible = l.baseVisible || (navMode.isHelicopter &&
                 org.forestnav.app.map.LayerStyle.airModeAdds(l.name))
         }
         mapView.requestDraw()
         // a layer that was hidden has no shapes loaded; load them now that it is shown
-        if (mapStarted) loadViewport(false)
+        if (mapStarted) loadViewport(false, force = true)
     }
 
     private fun relayout() {
@@ -2559,7 +3566,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         root.addView(
             bar,
             if (landscape) {
-                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.42f)
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, org.forestnav.app.map.DeviceProfile.current.landscapePanelWeight)
                     .apply { gravity = android.view.Gravity.TOP }
             } else {
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -2581,9 +3588,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
     private fun refreshCommands() {
         val bar = leftPanel ?: return
         bar.removeAllViews()
-        for ((i, cmd) in commands.withIndex()) {
-            bar.addView(commandButton(cmd), gridParams(i))
-        }
+        mainGridButtons().forEachIndexed { i, b -> bar.addView(b, gridParams(i)) }
     }
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
@@ -2653,7 +3658,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
             } catch (e: Exception) { continue }
             val foreignZone = layerCrs.kind == Utm.Crs.UTM_METERS && layerCrs.utmZone != workingZone()
             val geo = layerCrs.kind == Utm.Crs.WGS84_DEGREES || layerCrs.kind == Utm.Crs.ALBERS || foreignZone
-            val shapes = if (geo) projectShapes(raw, layerCrs.kind, f, layerCrs.utmZone) else raw
+            val shapes = if (geo) projectShapes(raw, layerCrs.kind, f, layerCrs.utmZone, layerCrs.southern) else raw
 
             val cls = routeClassFor(stem)
             val speed = when (cls) {
@@ -2758,41 +3763,10 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         val features: Int,
         val vertices: Int,
         val alreadyBuilt: Boolean,
+        val problem: String? = null,
     )
 
-    private fun networkCandidates(dir: SafMapDir): List<NetworkCandidate> {
-        val built = dir.listFiles()
-            .filter { it.endsWith(".shp", true) }
-            .map { it.substringBeforeLast('.').lowercase() }
-            .filter { it.endsWith("_network") || it.startsWith("network_") }
-            .toSet()
-        return dir.listFiles()
-            .filter { it.endsWith(".shp", true) }
-            .map { it.substringBeforeLast('.') }
-            .distinct()
-            .filter { isRoutableLayer(it) }
-            .filterNot { it.lowercase() in built }
-            .sorted()
-            .map { stem ->
-                var feats = 0
-                var verts = 0
-                runCatching {
-                    val head = dir.readHeader("$stem.shp", 100)
-                    val info = head?.let { runCatching { org.gcap.core.ShpFormat.shpHeader(it) }.getOrNull() }
-                    if (info != null) {
-                        val bytes = dir.readFile("$stem.shp")
-                        if (bytes != null) {
-                            val shapes = org.gcap.core.ShpFormat.readShp(
-                                bytes, info.xmin, info.ymin, info.xmax, info.ymax,
-                            )
-                            feats = shapes.size
-                            verts = shapes.sumOf { sh -> sh.parts.sumOf { part -> part.size } }
-                        }
-                    }
-                }
-                NetworkCandidate(stem, routeClassFor(stem), feats, verts, false)
-            }
-    }
+    private var networkPickerBusy = false
 
     /**
      * Choose one layer and build its network.
@@ -2803,16 +3777,36 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
      */
     private fun showNetworkBuilder() {
         val dir = mapDir ?: run { toast("Pick a folder first"); return }
-        val cands = networkCandidates(dir)
-        if (cands.isEmpty()) {
-            toast("No line layers left to build. Every routable layer already has a network.")
-            return
+        if (NetworkBuilds.gate.running) { toast("A network is being built. Wait for it to finish."); return }
+        if (networkPickerBusy) return
+        networkPickerBusy = true
+        // Counting means reading and parsing every road layer, which on a big roads layer takes long enough
+        // to freeze the screen; it happens on a worker behind a box that says what it is on.
+        ProgressRun.run(this, "Build a network", "Looking at the line layers...", { report ->
+            val stems = NetworkCandidates.stemsToOffer(dir.listFiles(), ::isRoutableLayer)
+            stems.mapIndexed { i, stem ->
+                report("Counting the lines in $stem (${i + 1} of ${stems.size})...")
+                val c = NetworkCandidates.count(dir, stem)
+                NetworkCandidate(stem, routeClassFor(stem), c.features, c.vertices, false, c.problem)
+            }
+        }) { result ->
+            networkPickerBusy = false
+            val cands = result.getOrNull()
+            when {
+                cands == null -> toast("Could not look at the layers: ${result.exceptionOrNull()?.javaClass?.simpleName ?: "unknown problem"}")
+                cands.isEmpty() -> toast("No line layers left to build. Every routable layer already has a network.")
+                else -> showNetworkPicker(dir, cands)
+            }
         }
+    }
+
+    private fun showNetworkPicker(dir: SafMapDir, cands: List<NetworkCandidate>) {
         val labels = cands.map {
-            "${it.cls.name.lowercase().replaceFirstChar { c -> c.uppercase() }}  ${it.stem}  " +
-                "(${it.features} lines, ${it.vertices} points)"
+            val what = if (it.problem != null) "could not be counted: ${it.problem}"
+            else "${it.features} lines, ${it.vertices} points"
+            "${it.cls.name.lowercase().replaceFirstChar { c -> c.uppercase() }}  ${it.stem}  ($what)"
         }.toTypedArray()
-        android.app.AlertDialog.Builder(this)
+        StyledBuilder(this)
             .setTitle("Build a network")
             .setItems(labels) { _, which -> confirmNetworkBuild(dir, cands[which]) }
             .setNegativeButton("Close", null)
@@ -2868,7 +3862,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
                     "Your line layer is not changed."
         })
 
-        android.app.AlertDialog.Builder(this)
+        StyledBuilder(this)
             .setTitle("Build ${cand.stem} network?")
             // Scrollable, and the explanation moved inside it. A custom view plus a
             // setMessage stack into one fixed-height panel, which on the 720x1560 BV5200
@@ -2899,33 +3893,27 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         weldM: Double,
         mergeM: Double?,
     ) {
-        val body = android.widget.TextView(this).apply {
-            text = "Building ${cand.stem}..."
-            textSize = 15f
-            setPadding((16 * density).toInt(), (16 * density).toInt(), (16 * density).toInt(), 0)
+        // Two builds at once doubled the memory and got the app killed. The gate is released by the build thread
+        // itself, so even a screen destroyed mid-build cannot leave it stuck or let a second one in.
+        if (!NetworkBuilds.gate.tryStart()) {
+            toast("A network is already being built. Wait for it to finish.")
+            return
         }
-        val dlg = android.app.AlertDialog.Builder(this)
-            .setTitle("Network")
-            .setView(body)
-            .setNegativeButton("Close", null)
-            .setCancelable(false)
-            .create()
-        dlg.show()
-        Thread {
-            // A build over a large layer takes minutes; say which stage it is on, so a
-            // working build does not look like a frozen app.
-            val stage = java.util.concurrent.atomic.AtomicReference("Reading layer")
+        if (networkLoadingStem != null) {
+            NetworkBuilds.gate.finish()
+            toast("The $networkLoadingStem network is still loading. Try again in a moment.")
+            return
+        }
+        ProgressRun.run(this, "Building the ${cand.stem} network", "Reading the layer", { report ->
+            // A build over a large layer takes minutes; say which stage it is on, so a working build
+            // does not look like a frozen app.
+            val stage = java.util.concurrent.atomic.AtomicReference("Reading the layer")
+            val startedAt = System.currentTimeMillis()
             val ticker = Thread {
-                val startedAt = System.currentTimeMillis()
                 try {
                     while (!Thread.currentThread().isInterrupted) {
+                        report("${stage.get()}\n${(System.currentTimeMillis() - startedAt) / 1000} s")
                         Thread.sleep(1000)
-                        val secs = (System.currentTimeMillis() - startedAt) / 1000
-                        runOnUiThread {
-                            if (dlg.isShowing) {
-                                body.text = "Building ${cand.stem}...\n${stage.get()}\n${secs}s"
-                            }
-                        }
                     }
                 } catch (e: InterruptedException) {
                     // normal: the build finished and stopped the ticker
@@ -2933,53 +3921,77 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
             }
             ticker.isDaemon = true
             ticker.start()
-            var built: NetworkBuildResult? = null
-            val text = runCatching {
-                buildNetworkText(dir, cand, simplifyM, weldM, mergeM, stage, built)
-            }.getOrElse { "Failed: ${it.javaClass.simpleName}: ${it.message}" }
-            ticker.interrupt()
-            runOnUiThread {
-                // Register what was just built. Without this the files are on disk but
-                // the map still routes on nothing, and Navigate reports no network.
-                built?.let { r ->
-                    if (r.networks.isNotEmpty()) {
-                        networks = networks + r.networks
-                        selectedNetworkStem = r.networks.keys.firstOrNull()
-                        selectedNetworkStem?.let {
-                            val tr = System.currentTimeMillis()
-            navRouter = org.gcap.core.nav.Router(r.networks.getValue(it))
-            android.util.Log.i("NavDiag", "Router($it) built in ${System.currentTimeMillis() - tr}ms")
-                            if (navigating) plotNavRoute()
-                        }
-                        updateNetworkReport()
-                    }
-                }
+            try {
+                buildNetwork(dir, cand, simplifyM, weldM, mergeM, stage)
+            } finally {
+                ticker.interrupt()
+                NetworkBuilds.gate.finish()
             }
-            runOnUiThread {
-                if (dlg.isShowing) dlg.dismiss()
-                android.app.AlertDialog.Builder(this)
-                    .setTitle("${cand.stem} network")
-                    .setMessage(text)
-                    .setPositiveButton("OK", null)
-                    .show()
+        }) { result -> onNetworkBuilt(cand, result) }
+    }
+
+    /** What a build produced: the report to show, and the network itself when one was made. */
+    private class NetworkOutcome(
+        val text: String,
+        val graph: org.gcap.core.nav.NetworkGraph?,
+        val files: Map<String, String>?,
+    )
+
+    /** On the main thread: the build is over. Hand the new network to the map, then say what happened. */
+    private fun onNetworkBuilt(cand: NetworkCandidate, result: Result<NetworkOutcome>) {
+        val out = result.getOrNull()
+        if (out == null) {
+            val err = result.exceptionOrNull()
+            val why = if (err is OutOfMemoryError) {
+                "The phone ran out of memory building ${cand.stem}. Try a larger Simplify value (for example 10 m), " +
+                    "or build a smaller layer."
+            } else {
+                "Failed: ${err?.javaClass?.simpleName}: ${err?.message}"
             }
-        }.start()
+            showNetworkReport("${cand.stem} network not built", why)
+            return
+        }
+        var text = out.text
+        val graph = out.graph
+        if (graph != null) {
+            out.files?.let { networkFilesByStem[cand.stem] = it }
+            networks = networks + (cand.stem to graph)
+            val d = org.gcap.core.nav.NetworkHandoff.decide(cand.stem, selectedNetworkStem, navigating)
+            if (d.select) useLoadedNetwork(graph, cand.stem) else updateNetworkReport()
+            android.util.Log.i(
+                "NavDiag",
+                "network ${cand.stem} handed to the map: nodes=${graph.nodeCount} edges=${graph.edges.size} " +
+                    "selected=${d.select} loaded=${networks.keys}",
+            )
+            text += "\n\n" + d.note
+        }
+        showNetworkReport("${cand.stem} network", text)
+    }
+
+    private fun showNetworkReport(title: String, message: String) {
+        StyledBuilder(this)
+            .setTitle(title)
+            .setMessage(message)
+            .setPositiveButton("OK", null)
+            .show()
     }
 
     /** Do the work off the UI thread and describe what came out. */
-    private fun buildNetworkText(
+    private fun buildNetwork(
         dir: SafMapDir,
         cand: NetworkCandidate,
         simplifyM: Double,
         weldM: Double,
         mergeM: Double?,
         stage: java.util.concurrent.atomic.AtomicReference<String>,
-        sink: NetworkBuildResult?,
-    ): String {
-        val bytes = dir.readFile("${cand.stem}.shp") ?: return "Could not read ${cand.stem}.shp"
-        val info = org.gcap.core.ShpFormat.shpHeader(bytes) ?: return "Could not read the header"
+    ): NetworkOutcome {
+        val bytes = dir.readFile("${cand.stem}.shp")
+            ?: return NetworkOutcome("Could not read ${cand.stem}.shp", null, null)
+        val info = org.gcap.core.ShpFormat.shpHeader(bytes)
+            ?: return NetworkOutcome("Could not read the header", null, null)
         val raw = org.gcap.core.ShpFormat.readShp(bytes, info.xmin, info.ymin, info.xmax, info.ymax)
             .map { org.gcap.core.prep.LineHealing.Line(it.parts, it.recordIndex) }
+        dir.dropCached("${cand.stem}.shp")
 
         var lines = raw
         val notes = ArrayList<String>()
@@ -3003,23 +4015,16 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
             for (p in l.parts) for (xy in p) { flat[k++] = xy[0]; flat[k++] = xy[1] }
             org.gcap.core.nav.SourceLine(flat, cand.stem, cand.cls)
         }
-        stage.set("Welding and building graph")
+        stage.set("Welding and building the graph")
         val tBuild = System.currentTimeMillis()
         val (graph, report) = org.gcap.core.nav.NetworkBuilder(
             toleranceM = weldM,
             allowSupervisedGaps = true,
         ).build(sources)
         val buildMs = System.currentTimeMillis() - tBuild
-        if (report.edgeCount == 0) return "No usable lines: the network came out empty."
+        if (report.edgeCount == 0) return NetworkOutcome("No usable lines: the network came out empty.", null, null)
 
-        // Hand the graph back so the map can route on it straight away, rather than
-        // only after a restart.
-        @Suppress("UNUSED_EXPRESSION")
-        run {
-            if (sink != null) sink.networks = mapOf(cand.stem to graph)
-        }
-
-        stage.set("Writing files")
+        stage.set("Writing the files")
         val base = networkFileName(cand.stem).removeSuffix(".shp")
         val written = org.gcap.core.nav.NetworkWriter.write(
             graph, zone = workingZone(), datum = org.gcap.core.nav.NetworkWriter.Datum.NAD83,
@@ -3031,7 +4036,10 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
                 missing += name
             }
         }
-        dir.clearCaches()
+
+        stage.set("Checking the files")
+        // listed here, on the worker, so the screen is not left to do a cold folder listing
+        val files = networkFilesIn(dir, cand.stem)
 
         val totalKm = graph.edges.sumOf { it.lengthM } / 1000.0
         val sb = StringBuilder()
@@ -3052,6 +4060,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         }).append("\n")
         if (missing.isNotEmpty()) {
             sb.append("NOT written: ").append(missing.joinToString(", "))
+            sb.append("\nThe network is loaded for this session, but it will not be there after a restart.")
         } else {
             val check = written.keys.map { it.substringAfterLast('.') }
             val present = check.filter { dir.childExists("${base}.$it") }
@@ -3062,7 +4071,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
                 .append(" separate areas. A route is only possible inside one of them;")
                 .append(" across a gap the app says the two points are not connected.")
         }
-        return sb.toString()
+        return NetworkOutcome(sb.toString(), graph, files)
     }
 
     /**
@@ -3081,6 +4090,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         val reason: String,
         val geo: org.gcap.core.raster.GeoTiff? = null,
         val bytes: org.forestnav.app.map.PfdByteSource? = null,
+        val pyramid: org.gcap.core.raster.GeoTiffPyramid? = null,
     )
 
     private class RasterProbe(
@@ -3089,6 +4099,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         val geo: org.gcap.core.raster.GeoTiff?,
         val bytes: org.forestnav.app.map.PfdByteSource?,
         val rejected: List<String>,
+        val pyramid: org.gcap.core.raster.GeoTiffPyramid? = null,
     ) {
         /** Every raster found, renderable or not, for Layer settings and Verify layers. */
         var entries: List<RasterEntry> = emptyList()
@@ -3101,8 +4112,11 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
      * the folder was invisible and could not be chosen. Now each is examined and
      * reported on, and [preferred] decides which one is actually used.
      */
-    private fun probeRaster(dir: SafMapDir, preferred: String = ""): RasterProbe {
-        val candidates = dir.listFiles().filter { org.forestnav.app.map.ScaleLayerPolicy.isUnsupportedRaster(it) }
+    private fun probeRaster(dir: SafMapDir, preferred: String = "", keepOpen: Boolean = true): RasterProbe {
+        // a DEM holds heights, not colours: drawn as a basemap it is noise
+        val candidates = dir.listFiles().filter {
+            org.forestnav.app.map.ScaleLayerPolicy.isUnsupportedRaster(it) && !org.gcap.core.nav.DemElevation.looksLikeDem(it)
+        }
         if (candidates.isEmpty()) return RasterProbe(false, null, null, null, emptyList())
 
         val entries = ArrayList<RasterEntry>()
@@ -3120,24 +4134,41 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
                 continue
             }
             val bytes = org.forestnav.app.map.PfdByteSource(pfd, size)
-            val g = org.gcap.core.raster.GeoTiff.open(bytes, org.forestnav.app.map.AndroidJpegDecoder())
-            when {
-                g == null -> {
-                    bytes.close()
-                    entries += RasterEntry(stem, false, "not a TIFF this app can read")
+            // opened, so it has to be closed on every path out: a raster that throws while being read must not keep its descriptor
+            var keep = false
+            try {
+                // the overviews inside the file, when it has them, are what keep a large basemap quick zoomed out
+                val pyr = org.gcap.core.raster.GeoTiffPyramid.open(bytes, org.forestnav.app.map.AndroidJpegDecoder())
+                val g = pyr?.levels?.firstOrNull()
+                    ?: org.gcap.core.raster.GeoTiff.open(bytes, org.forestnav.app.map.AndroidJpegDecoder())
+                when {
+                    g == null -> entries += RasterEntry(stem, false, "not a TIFF this app can read")
+                    !g.georeferenced -> entries += RasterEntry(stem, false, "no georeferencing, so it cannot be placed on the map")
+                    g.unsupported() != null -> entries += RasterEntry(stem, false, g.unsupported()!!.reason.substringBefore('.'))
+                    else -> {
+                        // Read .prj sidecar if available
+                        val prjText = prjSidecarFor(dir, f)
+                        val md = mapOf("format" to "tiff")
+                        val rasterCrs = org.gcap.core.raster.RasterCrs.classify("tiff", md, prjText, workingZone())
+                        if (!org.gcap.core.raster.RasterCrs.isSupported(rasterCrs)) {
+                            entries += RasterEntry(stem, false, "unsupported raster CRS (${rasterCrs})")
+                        } else {
+                            entries += RasterEntry(
+                                stem, true,
+                                "${g.width} x ${g.height}, compression ${g.compression}" +
+                                    ((pyr?.levelCount ?: 1) - 1).let { if (it > 0) ", $it overviews" else "" },
+                                g, bytes, pyr?.takeIf { it.levelCount > 1 },
+                            )
+                            keep = true
+                        }
+                    }
                 }
-                !g.georeferenced -> {
-                    bytes.close()
-                    entries += RasterEntry(stem, false, "no georeferencing, so it cannot be placed on the map")
-                }
-                g.unsupported() != null -> {
-                    val why = g.unsupported()!!.reason
-                    bytes.close()
-                    entries += RasterEntry(stem, false, why.substringBefore('.'))
-                }
-                else -> entries += RasterEntry(
-                    stem, true, "${g.width} x ${g.height}, compression ${g.compression}", g, bytes,
-                )
+            } catch (e: OutOfMemoryError) {
+                entries += RasterEntry(stem, false, "too big to open with this phone's memory")
+            } catch (e: Exception) {
+                entries += RasterEntry(stem, false, "could not be read (${e.javaClass.simpleName})")
+            } finally {
+                if (!keep) bytes.close()
             }
         }
 
@@ -3145,15 +4176,27 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         // The chosen basemap wins; otherwise the first that can be drawn.
         val chosen = entries.firstOrNull { it.renderable && it.stem.equals(preferred, true) }
             ?: entries.firstOrNull { it.renderable }
-        val p = RasterProbe(true, chosen?.stem, chosen?.geo, chosen?.bytes, rejected)
-        p.entries = entries
+        val used = if (keepOpen) chosen else null
+        // Only the raster that will be drawn keeps its file open. The others were opened to be looked at; leaving
+        // them open held a descriptor and its buffers for every extra raster in the folder, for as long as the app ran.
+        val settled = entries.map { e ->
+            if (e.bytes != null && e !== used) {
+                e.bytes.close()
+                e.copy(geo = null, bytes = null, pyramid = null)
+            } else e
+        }
+        val p = RasterProbe(true, used?.stem, used?.geo, used?.bytes, rejected, used?.pyramid)
+        p.entries = settled
         return p
     }
 
     /** Runs on the UI thread: swap in the probed raster and close the one it replaces. */
     private fun applyRasterProbe(p: RasterProbe) {
         if (!p.candidatesPresent) {
+            rasterBytes?.close()
+            rasterBytes = null
             rasterSource = null
+            rasterPyramid = null
             rasterName = null
             mapView.setRaster(null, null, null)
             return
@@ -3161,6 +4204,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         rasterBytes?.close()
         rasterBytes = p.bytes
         rasterSource = p.geo
+        rasterPyramid = p.pyramid
         rasterName = p.name
         if (p.geo == null) {
             // Nothing drawable was chosen. The bitmap already decoded for a previous
@@ -3182,6 +4226,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
      */
     private fun refreshRaster() {
         val g = rasterSource ?: return
+        val pyr = rasterPyramid
         if (!mapStarted) return
         if (mapView.width <= 0) {
             // the view has not been laid out yet; a raster cannot be decoded for a
@@ -3203,12 +4248,31 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         // ran the phone out of memory. Decode one screen at a time, and if the user has
         // moved on again, throw the result away rather than showing it late.
         val ticket = ++rasterTicket
-        rasterWorker.execute {
-            val px = IntArray(w * h)
-            val ok = runCatching { g.decodeWindow(world, w, h, px) }.getOrDefault(false)
-            if (!ok) return@execute
-            if (ticket != rasterTicket) return@execute
-            val bmp = android.graphics.Bitmap.createBitmap(px, w, h, android.graphics.Bitmap.Config.ARGB_8888)
+        rasterWorker.execute(SafeWork.guard("raster-decode", { t ->
+            // the screen-sized buffers did not fit: forget the stamp so a later pan tries again, and say so once
+            runOnUiThread {
+                if (ticket == rasterTicket) rasterStamp = ""
+                if (t is OutOfMemoryError && !rasterOomReported) {
+                    rasterOomReported = true
+                    toast("The phone ran out of memory drawing the basemap. Zoom in, or switch the basemap off in Layer settings.")
+                }
+            }
+        }) {
+            // a drag queues one of these per touch event; only the newest is worth decoding
+            if (ticket != rasterTicket) return@guard
+            // the coarsest overview still as sharp as the screen: zoomed out, a level a few hundred pixels across is read
+            // instead of every row of the full image
+            val level = pyr?.levelFor((world[2] - world[0]) / w) ?: g
+            // Zoomed in past the raster's own pixels, it is decoded at its own size and the canvas enlarges it with
+            // filtering; decoded at screen size each pixel became a hard-edged square.
+            val ownW = ((world[2] - world[0]) / level.pixelScaleX).toInt() + 2
+            val dw = ownW.coerceIn(1, w)
+            val dh = if (dw < w) (h.toLong() * dw / w).toInt().coerceAtLeast(1) else h
+            val px = IntArray(dw * dh)
+            val ok = runCatching { level.decodeWindow(world, dw, dh, px) }.getOrDefault(false)
+            if (!ok) return@guard
+            if (ticket != rasterTicket) return@guard
+            val bmp = android.graphics.Bitmap.createBitmap(px, dw, dh, android.graphics.Bitmap.Config.ARGB_8888)
             runOnUiThread {
                 if (ticket != rasterTicket) {
                     bmp.recycle()
@@ -3216,7 +4280,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
                 }
                 mapView.setRaster(bmp, world, stamp)
             }
-        }
+        })
     }
 
     /**
@@ -3226,107 +4290,130 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
      * headers, so opening it costs nothing even in a 600 MB folder, and every proposed
      * write goes to a new name with the original left alone.
      */
+    private class PrepareOutcome(
+        val body: String,
+        val advice: List<org.gcap.core.prep.LayerPreparation.Advice>,
+        val actionable: Boolean,
+    )
+
     private fun showPrepareLayers() {
         val dir = mapDir ?: run { toast("Pick a folder first"); return }
-        val files = dir.listFiles()
-        // The app's own network output is not a layer the user prepared, so auditing it
-        // would offer to "fix" files this app wrote minutes ago.
-        val shp = files.filter {
-            it.endsWith(".shp", true) &&
-                !it.startsWith("network_", true) &&
-                !it.substringBeforeLast('.').endsWith("_network", true)
-        }
-        if (shp.isEmpty()) { toast("No shapefiles in this folder"); return }
-
-        val zone = workingZone()
-        // "Is this project in degrees" is decided by counting the layers that are, not
-        // by asking whether any layer is projected. The old test asked the second
-        // question, so a folder whose .prj files could not be read or were in a
-        // projection this app does not recognise was reported as being in degrees.
-        // That is the wrong answer stated confidently, on a folder that is fine.
-        val recognised = shp.mapNotNull { f ->
-            runCatching { Utm.classify(prjFor(dir, f)).kind }.getOrNull()
-        }
-        val projectedCount = recognised.count { it == Utm.Crs.UTM_METERS }
-        val geographicCount = recognised.count { it == Utm.Crs.WGS84_DEGREES }
-        val projectGeo = recognised.isNotEmpty() && geographicCount > projectedCount
-
-        val facts = shp.map { f ->
-            val stem = f.substringBeforeLast('.')
-            val size = dir.sizeOf(f) ?: 0L
-            val c = runCatching { Utm.classify(prjFor(dir, f)) }.getOrNull()
-            val deliberate = stem.equals("points", true) || stem.equals("tracks", true)
-            org.gcap.core.prep.LayerPreparation.LayerFacts(
-                stem = stem,
-                fileBytes = size,
-                crsLabel = when (c?.kind) {
-                    Utm.Crs.UTM_METERS -> "UTM ${c.utmZone}N"
-                    Utm.Crs.WGS84_DEGREES -> "WGS84 degrees"
-                    Utm.Crs.ALBERS -> "Albers"
-                    Utm.Crs.OTHER -> "unrecognised"
-                    null -> "no .prj"
-                },
-                crsZone = c?.utmZone ?: 0,
-                geographic = c?.kind == Utm.Crs.WGS84_DEGREES,
-                deliberateDegrees = deliberate,
-                routable = isRoutableLayer(stem),
-            )
-        }
-        val advice = org.gcap.core.prep.LayerPreparation.audit(facts, zone, projectGeo)
-        val actionable = advice.filter { it.action != null }
-
-        val body = StringBuilder()
-        body.append("Working zone: ").append(
-            if (projectGeo) "degrees" else "UTM ${zone}N",
-        ).append("\n")
-        body.append("Estimated in memory: ")
-            .append("%.0f".format(facts.sumOf { org.gcap.core.prep.LayerPreparation.estimatedHeapMiB(it.fileBytes) }))
-            .append(" MiB across ${facts.size} layers\n\n")
-        if (actionable.isEmpty()) {
-            body.append("Nothing to do: no layer is off-CRS or heavy enough to matter.")
-        } else {
-            body.append("Worth a look:\n")
-            for (a in actionable) {
-                val verb = if (a.action == org.gcap.core.prep.LayerPreparation.Action.REPROJECT) {
-                    "reproject to ${a.outputStem}"
-                } else {
-                    "write ${a.outputStem}"
-                }
-                body.append("  ").append(a.stem).append(" - ").append(a.detail).append("\n")
-                body.append("      would ").append(verb).append("\n")
+        // Every layer's size and .prj is read through the folder, one by one: on a big folder that is long enough to
+        // hold the screen, so it runs behind a counted box.
+        ProgressRun.run(this, "Prepare layers", "Listing the layers…", { reportStep ->
+            val files = dir.listFiles()
+            // The app's own network output is not a layer the user prepared, so auditing it
+            // would offer to "fix" files this app wrote minutes ago.
+            val shp = files.filter {
+                it.endsWith(".shp", true) &&
+                    !it.startsWith("network_", true) &&
+                    !it.substringBeforeLast('.').endsWith("_network", true)
             }
-        }
+            if (shp.isEmpty()) return@run null
 
-        val scroll = android.widget.ScrollView(this)
-        scroll.addView(android.widget.TextView(this).apply {
-            text = body.toString()
-            setPadding(24, 24, 24, 24)
-            textSize = 11f
-            typeface = android.graphics.Typeface.MONOSPACE
-        })
-        android.app.AlertDialog.Builder(this)
-            .setTitle("Prepare layers")
-            .setView(scroll)
-            .setPositiveButton("Leave as is", null)
-            .apply {
-                if (actionable.isNotEmpty()) {
-                    setNeutralButton("Act on one") { _, _ ->
-                        chooseLayerToPrepare(advice)
+            val zone = workingZone()
+            // "Is this project in degrees" is decided by counting the layers that are, not
+            // by asking whether any layer is projected. The old test asked the second
+            // question, so a folder whose .prj files could not be read or were in a
+            // projection this app does not recognise was reported as being in degrees.
+            // That is the wrong answer stated confidently, on a folder that is fine.
+            val classified = shp.mapIndexed { i, f ->
+                reportStep("Checking layer ${i + 1} of ${shp.size}\n${f.substringBeforeLast('.')}")
+                f to runCatching { Utm.classify(prjFor(dir, f)) }.getOrNull()
+            }
+            val recognised = classified.mapNotNull { it.second?.kind }
+            val projectedCount = recognised.count { it == Utm.Crs.UTM_METERS }
+            val geographicCount = recognised.count { it == Utm.Crs.WGS84_DEGREES }
+            val projectGeo = recognised.isNotEmpty() && geographicCount > projectedCount
+
+            val facts = classified.map { (f, c) ->
+                val stem = f.substringBeforeLast('.')
+                val size = dir.sizeOf(f) ?: 0L
+                val deliberate = stem.equals("points", true) || stem.equals("tracks", true)
+                org.gcap.core.prep.LayerPreparation.LayerFacts(
+                    stem = stem,
+                    fileBytes = size,
+                    crsLabel = when (c?.kind) {
+                        Utm.Crs.UTM_METERS -> "UTM ${c.utmZone}N"
+                        Utm.Crs.WGS84_DEGREES -> "WGS84 degrees"
+                        Utm.Crs.ALBERS -> "Albers"
+                        Utm.Crs.LAMBERT -> "Lambert"
+                        Utm.Crs.MERCATOR -> "Web Mercator"
+                        Utm.Crs.OTHER -> "unrecognised"
+                        null -> "no .prj"
+                    },
+                    crsZone = c?.utmZone ?: 0,
+                    geographic = c?.kind == Utm.Crs.WGS84_DEGREES,
+                    deliberateDegrees = deliberate,
+                    routable = isRoutableLayer(stem),
+                )
+            }
+            reportStep("Working out what is worth a look")
+            val advice = org.gcap.core.prep.LayerPreparation.audit(facts, zone, projectGeo)
+            val actionable = advice.filter { it.action != null }
+
+            val body = StringBuilder()
+            body.append("Working zone: ").append(
+                if (projectGeo) "degrees" else "UTM ${zone}N",
+            ).append("\n")
+            body.append("Estimated in memory: ")
+                .append("%.0f".format(facts.sumOf { org.gcap.core.prep.LayerPreparation.estimatedHeapMiB(it.fileBytes) }))
+                .append(" MiB across ${facts.size} layers\n\n")
+            if (actionable.isEmpty()) {
+                body.append("Nothing to do: no layer is off-CRS or heavy enough to matter.")
+            } else {
+                body.append("Worth a look:\n")
+                for (a in actionable) {
+                    val verb = if (a.action == org.gcap.core.prep.LayerPreparation.Action.REPROJECT) {
+                        "reproject to ${a.outputStem}"
+                    } else {
+                        "write ${a.outputStem}"
+                    }
+                    body.append("  ").append(a.stem).append(" - ").append(a.detail).append("\n")
+                    body.append("      would ").append(verb).append("\n")
+                }
+            }
+            PrepareOutcome(body.toString(), advice, actionable.isNotEmpty())
+        }) { result ->
+            val out = result.getOrNull()
+            if (out == null) {
+                toast(
+                    if (result.isSuccess) "No shapefiles in this folder"
+                    else "Could not look at the layers: ${result.exceptionOrNull()?.javaClass?.simpleName ?: "unknown problem"}",
+                )
+                return@run
+            }
+            val scroll = android.widget.ScrollView(this)
+            scroll.addView(android.widget.TextView(this).apply {
+                text = out.body
+                setPadding(24, 24, 24, 24)
+                textSize = 11f
+                typeface = android.graphics.Typeface.MONOSPACE
+            })
+            StyledBuilder(this)
+                .setTitle("Prepare layers")
+                .setView(scroll)
+                .setPositiveButton("Leave as is", null)
+                .apply {
+                    if (out.actionable) {
+                        setNeutralButton("Act on one") { _, _ ->
+                            chooseLayerToPrepare(out.advice)
+                        }
                     }
                 }
-            }
-            .show()
+                .show()
+        }
     }
 
     /** Step through the layers worth acting on, one at a time. */
     private fun chooseLayerToPrepare(advice: List<org.gcap.core.prep.LayerPreparation.Advice>) {
         val actionable = advice.filter { it.action != null }
         val labels = actionable.map { it.stem }.toTypedArray()
-        android.app.AlertDialog.Builder(this)
+        StyledBuilder(this)
             .setTitle("Which layer?")
             .setItems(labels) { _, which ->
                 val a = actionable[which]
-                android.app.AlertDialog.Builder(this)
+                StyledBuilder(this)
                     .setTitle(a.stem)
                     .setMessage(a.detail + "\n\nThe original file is kept. A new layer is written beside it.")
                     .setPositiveButton("Do it") { _, _ -> applyPreparation(a) }
@@ -3342,12 +4429,16 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         val dir = mapDir ?: return
         val out = a.outputStem ?: return
         val action = a.action ?: return
-        Thread {
-            val msg = runCatching { prepareOne(dir, a.stem, out, action) }.getOrElse {
-                "Could not write $out: ${it.message ?: it.javaClass.simpleName}"
-            }
-            runOnUiThread { toast(msg) }
-        }.start()
+        ProgressRun.run(this, "Writing $out", "Reading ${a.stem}", { report ->
+            prepareOne(dir, a.stem, out, action, report)
+        }) { result ->
+            toast(
+                result.getOrElse {
+                    if (it is OutOfMemoryError) "Could not write $out: the phone ran out of memory. The original is unchanged."
+                    else "Could not write $out: ${it.message ?: it.javaClass.simpleName}"
+                },
+            )
+        }
     }
 
     /**
@@ -3364,29 +4455,49 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         // A dialog opened while Settings is still up goes behind it, and the taps meant for
         // the new dialog land on Settings instead - which silently does nothing visible.
         settingsDialog?.dismiss()
-        val candidates = dir.listFiles()
-            .filter { it.endsWith(".shp", true) }
-            .map { it.substringBeforeLast('.') }
-            .distinct()
-            .filter { stem -> !stem.startsWith("network_", true) && !stem.endsWith("_network", true) }
-            .filter { stem -> lineShapeType(dir, stem) == 3 }
-            .sorted()
-        if (candidates.isEmpty()) {
-            toast("No line shapefiles in this folder")
-            return
-        }
-        android.app.AlertDialog.Builder(this)
-            .setTitle("Heal which line layer?")
-            .setItems(candidates.toTypedArray()) { _, which ->
-                planHealing(dir, candidates[which])
+        withLineLayers(dir) { candidates ->
+            if (candidates.isEmpty()) {
+                toast("No line shapefiles in this folder")
+                return@withLineLayers
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+            StyledBuilder(this)
+                .setTitle("Heal which line layer?")
+                .setItems(candidates.toTypedArray()) { _, which ->
+                    planHealing(dir, candidates[which])
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+    }
+
+    /**
+     * Line layers worth offering (network output left out), then [then] on the main thread.
+     *
+     * Telling a line layer from a point or polygon layer means reading each file's header, which over the folder is
+     * slow enough to hold the screen once there are a dozen layers; it runs behind a counted box instead.
+     */
+    private fun withLineLayers(dir: SafMapDir, then: (List<String>) -> Unit) {
+        ProgressRun.run(this, "Line layers", "Listing the layers…", { report ->
+            val files = dir.listFiles()
+            val stems = files
+                .filter { it.endsWith(".shp", true) }
+                .map { it.substringBeforeLast('.') }
+                .distinct()
+                .filter { stem -> !stem.startsWith("network_", true) && !stem.endsWith("_network", true) }
+            stems.mapIndexedNotNull { i, stem ->
+                report("Checking layer ${i + 1} of ${stems.size}\n$stem")
+                stem.takeIf { lineShapeType(dir, files, it) == 3 }
+            }.sorted()
+        }) { result ->
+            val stems = result.getOrNull()
+            if (stems == null) toast("Could not look at the layers: ${result.exceptionOrNull()?.javaClass?.simpleName ?: "unknown problem"}")
+            else then(stems)
+        }
     }
 
     /** 3 = polyline. Anything else cannot be healed as a line. */
-    private fun lineShapeType(dir: SafMapDir, stem: String): Int {
-        val f = dir.listFiles().firstOrNull {
+    private fun lineShapeType(dir: SafMapDir, files: List<String>, stem: String): Int {
+        val f = files.firstOrNull {
             it.substringBeforeLast('.').equals(stem, true) && it.endsWith(".shp", true)
         } ?: return -1
         val head = dir.readHeader(f, 100) ?: return -1
@@ -3412,6 +4523,9 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
      * takes about a second per tolerance, which would drop frames if done inline.
      */
     /** Show progress in the corner while a background read or write runs. */
+    private val ROUTE_BUSY = "Finding route…"
+    private val REROUTE_BUSY = "Re-routing…"
+
     private fun setBusy(label: String) {
         mapView.loadProgress = label
         mapView.invalidate()
@@ -3423,27 +4537,24 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
     }
 
     private fun planHealing(dir: SafMapDir, stem: String) {
-        setBusy("Reading $stem")
-        Thread {
-            val outcome = runCatching {
-                val lines = readHealingLines(dir, stem)
-                if (lines == null || lines.isEmpty()) {
-                    null
-                } else {
-                    // read once: over SAF a second read of a 1.3 MB layer is not free, and
-                    // the table below needs the same geometry the plan was measured on
-                    Triple(lines, org.gcap.core.prep.LineHealing.summariseLadder(lines), 0)
-                }
-            }.getOrElse { e ->
-                android.util.Log.e("ForestNav", "healing plan failed", e)
+        ProgressRun.run(this, "Heal $stem", "Step 1 of 2: reading $stem", { report ->
+            val lines = readHealingLines(dir, stem)
+            if (lines == null || lines.isEmpty()) {
                 null
+            } else {
+                // read once: over SAF a second read of a 1.3 MB layer is not free, and
+                // the table below needs the same geometry the plan was measured on
+                report("Step 2 of 2: measuring each tolerance on ${lines.size} lines")
+                Pair(lines, org.gcap.core.prep.LineHealing.summariseLadder(lines))
             }
+        }) { result ->
+            val outcome = result.getOrNull()
             if (outcome == null) {
-                runOnUiThread {
-                    clearBusy()
-                    toast("$stem could not be read. Try again, or check the file in QGIS.")
-                }
-                return@Thread
+                toast(
+                    if (result.exceptionOrNull() is OutOfMemoryError) "$stem is too big for this phone's memory to heal."
+                    else "$stem could not be read. Try again, or check the file in QGIS.",
+                )
+                return@run
             }
             val srcLines = outcome.first
             val ladder = outcome.second
@@ -3462,19 +4573,16 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
             body.append("Geometry moved is how far line ends shift to meet - the honest\n")
             body.append("check that a tolerance has not fused two separate roads. A jump from\n")
             body.append("hundreds of metres to kilometres means it has.\n")
-            runOnUiThread {
-                    clearBusy()
-                // Two dialogs, not one. An AlertDialog carrying both a message and an item
-                // list does not reliably render the list on Android, so the table is read
-                // first and the choice offered afterwards.
-                android.app.AlertDialog.Builder(this)
-                    .setTitle("Heal $stem")
-                    .setMessage(body.toString())
-                    .setPositiveButton("Choose a tolerance") { _, _ -> chooseTolerance(dir, stem, ladder) }
-                    .setNegativeButton("Cancel", null)
-                    .show()
-            }
-        }.start()
+            // Two dialogs, not one. An AlertDialog carrying both a message and an item
+            // list does not reliably render the list on Android, so the table is read
+            // first and the choice offered afterwards.
+            StyledBuilder(this)
+                .setTitle("Heal $stem")
+                .setMessage(body.toString())
+                .setPositiveButton("Choose a tolerance") { _, _ -> chooseTolerance(dir, stem, ladder) }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
     }
 
     /** Second step: the ladder is on screen, now offer the choices. */
@@ -3487,7 +4595,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
             val mark = if (p.toleranceM == org.gcap.core.prep.LineHealing.DEFAULT_TOLERANCE_M) " * " else "   "
             "%.1f m   %d junctions   %.0f m moved".format(p.toleranceM, p.junctionCandidates, p.lengthChangeM) + mark
         }.toTypedArray()
-        android.app.AlertDialog.Builder(this)
+        StyledBuilder(this)
             .setTitle("Tolerance for $stem")
             .setItems(labels) { _, which -> confirmHeal(dir, stem, ladder[which].toleranceM) }
             .setNegativeButton("Cancel", null)
@@ -3496,7 +4604,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
 
     private fun confirmHeal(dir: SafMapDir, stem: String, toleranceM: Double) {
         val out = "${stem}_healed"
-        android.app.AlertDialog.Builder(this)
+        StyledBuilder(this)
             .setTitle("Heal at ${"%.1f".format(toleranceM)} m?")
             .setMessage(
                 "Writes $out.shp beside the original.\n\n" +
@@ -3509,20 +4617,26 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
     }
 
     private fun applyHealing(dir: SafMapDir, stem: String, out: String, toleranceM: Double) {
-        setBusy("Healing $stem")
-        Thread {
-            val msg = runCatching { healOne(dir, stem, out, toleranceM) }.getOrElse {
-                "Could not write $out: ${it.message ?: it.javaClass.simpleName}"
-            }
-            runOnUiThread {
-                clearBusy()
-                toast(msg)
-                loadViewport(true)
-            }
-        }.start()
+        ProgressRun.run(this, "Healing $stem", "Step 1 of 3: reading $stem", { report ->
+            healOne(dir, stem, out, toleranceM, report)
+        }) { result ->
+            toast(
+                result.getOrElse {
+                    if (it is OutOfMemoryError) "Could not write $out: the phone ran out of memory. $stem is unchanged."
+                    else "Could not write $out: ${it.message ?: it.javaClass.simpleName}"
+                },
+            )
+            loadViewport(true)
+        }
     }
 
-    private fun healOne(dir: SafMapDir, stem: String, out: String, toleranceM: Double): String {
+    private fun healOne(
+        dir: SafMapDir,
+        stem: String,
+        out: String,
+        toleranceM: Double,
+        report: (String) -> Unit = {},
+    ): String {
         val files = dir.listFiles()
         fun sidecar(ext: String): ByteArray? {
             val f = files.firstOrNull {
@@ -3539,15 +4653,17 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
             workingZone() ?: 0, org.gcap.core.nav.NetworkWriter.Datum.NAD83,
         )
 
+        report("Step 2 of 3: joining the line ends of ${lines.size} lines at ${"%.1f".format(toleranceM)} m")
         val plan = org.gcap.core.prep.LineHealing.plan(lines, toleranceM)
         val healed = org.gcap.core.prep.LineHealing.heal(lines, toleranceM)
         val parts = healed.map { it.parts.flatMap { p -> p } }
         val written = org.gcap.core.prep.LayerPreparation.writeHealedPolylineLayer(
             parts, dbf, prjText, out,
         )
+        report("Step 3 of 3: writing $out")
         val moved = "%.0f".format(plan.lengthChangeM)
         val groups = "${plan.componentsBefore} to ${plan.componentsAfter}"
-        return "${writeAll(dir, written)}: ${plan.junctionCandidates} junctions joined, " +
+        return "${writeAll(dir, written, report)}: ${plan.junctionCandidates} junctions joined, " +
             "$moved m of geometry moved, separate groups $groups. " +
             "Switch $stem off in Layer settings, or the map draws both."
     }
@@ -3566,24 +4682,19 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
     private fun chooseRecordTrackTarget() {
         val dir = mapDir ?: run { toast("Pick a folder first"); return }
         settingsDialog?.dismiss()
-        val lines = dir.listFiles()
-            .filter { it.endsWith(".shp", true) }
-            .map { it.substringBeforeLast('.') }
-            .distinct()
-            .filter { st -> !st.startsWith("network_", true) && !st.endsWith("_network", true) }
-            .filter { lineShapeType(dir, it) == 3 }
-            .sorted()
-        val options = mutableListOf("off (tracks.shp only)")
-        options.addAll(lines)
-        // Save, not tap-to-apply: an accidental tap used to change where recordings go.
-        chooseWithSave("Record tracks into a line", options, recordTrackTarget()) { picked ->
-            val target = if (picked == options.first()) "" else lines[options.indexOf(picked) - 1]
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                .putString(PREF_RECORD_INTO, target).apply()
-            toast(
-                if (target.isBlank()) "Tracks go to tracks.shp only"
-                else "Tracks will also be written to $target.shp",
-            )
+        withLineLayers(dir) { lines ->
+            val options = mutableListOf("off (tracks.shp only)")
+            options.addAll(lines)
+            // Save, not tap-to-apply: an accidental tap used to change where recordings go.
+            chooseWithSave("Record tracks into a line", options, recordTrackTarget()) { picked ->
+                val target = if (picked == options.first()) "" else lines[options.indexOf(picked) - 1]
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putString(PREF_RECORD_INTO, target).apply()
+                toast(
+                    if (target.isBlank()) "Tracks go to tracks.shp only"
+                    else "Tracks will also be written to $target.shp",
+                )
+            }
         }
     }
 
@@ -3604,24 +4715,19 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
     private fun showCutLines() {
         val dir = mapDir ?: run { toast("Pick a folder first"); return }
         settingsDialog?.dismiss()
-        val lines = dir.listFiles()
-            .filter { it.endsWith(".shp", true) }
-            .map { it.substringBeforeLast('.') }
-            .distinct()
-            .filter { st -> !st.startsWith("network_", true) && !st.endsWith("_network", true) }
-            .filter { lineShapeType(dir, it) == 3 }
-            .sorted()
-        if (lines.isEmpty()) { toast("No line shapefiles in this folder"); return }
-        android.app.AlertDialog.Builder(this)
-            .setTitle("Cut which line layer?")
-            .setItems(lines.toTypedArray()) { _, which -> armCut(lines[which]) }
-            .setNegativeButton("Cancel", null)
-            .show()
+        withLineLayers(dir) { lines ->
+            if (lines.isEmpty()) { toast("No line shapefiles in this folder"); return@withLineLayers }
+            StyledBuilder(this)
+                .setTitle("Cut which line layer?")
+                .setItems(lines.toTypedArray()) { _, which -> armCut(lines[which]) }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
     }
 
     private fun armCut(stem: String) {
         val gap = cutGapM()
-        android.app.AlertDialog.Builder(this)
+        StyledBuilder(this)
             .setTitle("Cut $stem?")
             .setMessage(
                 "Tap the line on the map where it should be broken.\n\n" +
@@ -3687,7 +4793,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
                         "ForestNav",
                         "CUTDBG tap=(${at[0]}, ${at[1]}) nearestVertex=${"%.1f".format(nearest)}m res=$res",
                     )
-                    res to lines
+                    Triple(res, lines, at)
                 }
             }.getOrElse { err ->
                 android.util.Log.e("ForestNav", "cut lookup failed", err)
@@ -3699,24 +4805,24 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
                     toast("$stem could not be read.")
                     return@runOnUiThread
                 }
-                val (result, _) = outcome
+                val (result, readLines, tapAt) = outcome
                 when (result) {
                     is org.gcap.core.prep.LineCutTarget.Result.Found ->
                         confirmCut(stem, result.target, gap)
                     is org.gcap.core.prep.LineCutTarget.Result.Refused ->
-                        android.app.AlertDialog.Builder(this)
+                        StyledBuilder(this)
                             .setTitle("Cannot cut here")
                             .setMessage(cutRefusalText(result.reason, gap))
                             .setPositiveButton("OK", null)
                             .show()
                     org.gcap.core.prep.LineCutTarget.Result.NothingClose ->
-                        android.app.AlertDialog.Builder(this)
+                        StyledBuilder(this)
                             .setTitle("No line to cut here")
                             .setMessage(
                                 org.gcap.core.prep.LineCutTarget.explainNoCut(
-                                    lines = readHealingLines(dir, stem).orEmpty(),
-                                    x = projectTapToLayer(stem, e, n)[0],
-                                    y = projectTapToLayer(stem, e, n)[1],
+                                    lines = readLines,
+                                    x = tapAt[0],
+                                    y = tapAt[1],
                                     maxOffsetM = CUT_REACH_M,
                                     gapM = gap,
                                 ),
@@ -3757,7 +4863,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
     private fun confirmCut(stem: String, target: org.gcap.core.prep.LineCutTarget.Target, gap: Double) {
         val session = lineSession
         if (session == null) { cancelCut(); return }
-        android.app.AlertDialog.Builder(this)
+        StyledBuilder(this)
             .setTitle("Cut $stem here?")
             .setMessage(
                 "${"%.1f".format(target.offsetM)} m from the line you tapped.\n" +
@@ -3825,6 +4931,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         stem: String,
         out: String,
         action: org.gcap.core.prep.LayerPreparation.Action,
+        report: (String) -> Unit = {},
     ): String {
         val files = dir.listFiles()
         val shpFile = files.firstOrNull {
@@ -3840,6 +4947,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         val shapeType = info?.shapeType ?: 1
         val shapes = ShpFormat.readShp(bytes, -1e18, -1e18, 1e18, 1e18)
         if (shapes.isEmpty()) return "$stem holds no features"
+        report("Converting ${shapes.size} features")
 
         val prj = prjFor(dir, shpFile)
         val src = runCatching { Utm.classify(prj) }.getOrNull()
@@ -3863,7 +4971,8 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
             val parts = ArrayList<List<DoubleArray>>()
             var before = 0
             var after = 0
-            for (sh in shapes) {
+            for ((si, sh) in shapes.withIndex()) {
+                if (si % 500 == 0) report("Converting feature ${si + 1} of ${shapes.size}")
                 for (part in sh.parts) {
                     if (part.size < 2) continue
                     val moved = when (action) {
@@ -3882,7 +4991,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
             written = org.gcap.core.prep.LayerPreparation.writePolylineLayer(parts, dbf, prjText, out)
             if (action == org.gcap.core.prep.LayerPreparation.Action.SIMPLIFY && before > 0) {
                 val pct = if (before > 0) (100 - after * 100 / before) else 0
-                return "${writeAll(dir, written)}: $before -> $after vertices ($pct% fewer). " +
+                return "${writeAll(dir, written, report)}: $before -> $after vertices ($pct% fewer). " +
                     "Switch $stem off in Layer settings, or the map draws both."
             }
         }
@@ -3891,7 +5000,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         } else {
             ""
         }
-        return "${writeAll(dir, written)}$warn"
+        return "${writeAll(dir, written, report)}$warn"
     }
 
     /**
@@ -3929,10 +5038,12 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         }
     }
 
-    private fun writeAll(dir: SafMapDir, files: Map<String, ByteArray>): String {
+    private fun writeAll(dir: SafMapDir, files: Map<String, ByteArray>, report: (String) -> Unit = {}): String {
         var written = 0
         var failed: String? = null
-        for ((name, bytes) in files) {
+        for ((i, e) in files.entries.withIndex()) {
+            val (name, bytes) = e
+            report("Writing file ${i + 1} of ${files.size}: $name")
             val ok = dir.createFile(name, bytes) || dir.overwriteFile(name, bytes)
             if (ok) written++ else failed = name
         }
@@ -3946,14 +5057,15 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
      * Only file names are involved, so this costs a few directory listings rather than
      * the tens of seconds it takes to rebuild a graph.
      */
-    private fun discoverNetworks(dir: SafMapDir) {
-        networkFilesByStem.clear()
+    private fun discoverNetworks(dir: SafMapDir): Map<String, Map<String, String>> {
+        val found = LinkedHashMap<String, Map<String, String>>()
         for (layer in dir.listFiles().filter { f ->
             f.endsWith(".shp", true) && isRoutableLayer(f.substringBeforeLast('.'))
         }) {
             val stem = layer.substringBeforeLast('.')
-            networkFilesIn(dir, stem)?.let { networkFilesByStem[stem] = it }
+            networkFilesIn(dir, stem)?.let { found[stem] = it }
         }
+        return found
     }
 
     /**
@@ -3970,6 +5082,8 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         val prj = files["prj"]?.takeIf { it.isNotBlank() }?.let { dir.readFile(it) }
         val tRead = System.currentTimeMillis()
         android.util.Log.i("NavDiag", "net $stem: read ${System.currentTimeMillis() - tn}ms shpBytes=${shp.size}")
+        // read once into a graph; the raw files would only sit in the cache
+        files.values.filter { it.isNotBlank() }.forEach { dir.dropCached(it) }
         return when (val r = org.gcap.core.nav.NetworkReader.read(shp, dbf, prj)) {
             is org.gcap.core.nav.NetworkReader.Result.Ok -> {
                 android.util.Log.i(
@@ -4000,16 +5114,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
     }
 
     /** Which travel class a source layer belongs to, from its name. */
-    private fun routeClassFor(name: String): RouteClass {
-        val n = name.lowercase()
-        return when {
-            n.contains("bike") -> RouteClass.BIKE
-            n.contains("trail") -> RouteClass.TRAIL
-            n.contains("road") || n.contains("highway") -> RouteClass.ROAD
-            n.contains("access") || n.contains("track") -> RouteClass.ACCESS
-            else -> RouteClass.ACCESS
-        }
-    }
+    private fun routeClassFor(name: String): RouteClass = org.gcap.core.nav.RoutableLayers.classFor(name)
 
     /**
      * Whether a layer is one the crew travels along, and so gets its own network.
@@ -4019,12 +5124,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
      * into the network is how a route ends up cutting across country on a line that
      * is not a road.
      */
-    private fun isRoutableLayer(name: String): Boolean {
-        val n = name.lowercase()
-        return n.contains("road") || n.contains("highway") || n.contains("access") ||
-            n.contains("trail") || n.contains("track") || n.contains("transect") ||
-            n.contains("flight_path") || n.contains("bike")
-    }
+    private fun isRoutableLayer(name: String): Boolean = org.gcap.core.nav.RoutableLayers.isRoutable(name)
 
     /**
      * The network file name for a layer, in the form `ACCESS_network`.
@@ -4065,27 +5165,12 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
     }
 
     /** Which layer a network button routes on, or null when the project has none. */
-    private fun networkStemForButton(buttonId: String): String? {
-        val stems = availableStems.ifEmpty { networks.keys }
-        return when (buttonId) {
-            "net_b5" -> stems.firstOrNull { it.contains("access") || it.contains("track") }
-            "net_c4" -> stems.firstOrNull { it.contains("road") || it.contains("highway") }
-            "net_c5" -> stems.firstOrNull { it.contains("trail") }
-            else -> null
-        }
-    }
+    private fun networkStemForButton(buttonId: String): String? =
+        org.gcap.core.nav.RoutableLayers.stemForButton(buttonId, availableStems.ifEmpty { networks.keys }, navMode)
 
     /** The layer Navigate starts on for the current mode. */
-    private fun defaultNetworkStem(): String? {
-        val available = availableStems.ifEmpty { networks.keys }
-        return when (navMode) {
-            NavMode.AIR -> available.firstOrNull { it.contains("flight") || it.contains("air") }
-                ?: available.firstOrNull()
-            else -> available.firstOrNull { it.contains("access") }
-                ?: available.firstOrNull { it.contains("road") }
-                ?: available.firstOrNull()
-        }
-    }
+    private fun defaultNetworkStem(): String? =
+        org.gcap.core.nav.RoutableLayers.defaultStem(navMode, availableStems.ifEmpty { networks.keys })
 
     /**
      * One of the ACCESS/ROAD/TRAIL buttons.
@@ -4097,12 +5182,19 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
     private fun selectNetwork(buttonId: String): NavState {
         val stem = networkStemForButton(buttonId)
         val state = nav.chooseNetwork(buttonId)
+        // the saved networks are still being listed; answering "none in this project" now would be untrue
+        if (stem == null && discoveringNetworks) {
+            return state.copy(message = "Still looking for the saved networks. Try again in a moment.")
+        }
         if (stem == null) {
             // Cleared rather than left at the previous layer: a button that names a
             // network this project does not have must not leave the last one selected,
             // or Navigate quietly routes on a network the crew did not choose.
             selectedNetworkStem = null
+            wantedNetworkStem = null
             navRouter = null
+            routeJobs.cancel()
+            clearRouteBusy()
             updateNetworkReport()
             val label = org.gcap.core.nav.MainGrid.byId(buttonId)?.label(navMode) ?: buttonId
             return state.copy(message = "No $label network in this project. Press Network to build one.")
@@ -4115,6 +5207,7 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
         val dir = mapDir
         if (dir == null) {
             selectedNetworkStem = null
+            wantedNetworkStem = null
             navRouter = null
             updateNetworkReport()
             return state.copy(message = "Pick a folder first.")
@@ -4138,11 +5231,24 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
      */
     private fun requestNetwork(dir: SafMapDir, stem: String, quiet: Boolean) {
         networks[stem]?.let { useLoadedNetwork(it, stem); return }
+        wantedNetworkStem = stem
         if (networkLoadingStem == stem) return
         networkLoadingStem = stem
         val label = org.gcap.core.nav.MainGrid.byId(networkButtonForStem(stem))?.label(navMode) ?: stem
         setBusy("Loading $label network")
-        Thread {
+        SafeWork.thread("load-network-$stem", { t ->
+            // without this an out-of-memory ended the thread with the busy label up and networkLoadingStem set for good,
+            // which made every later press of the button answer "still loading"
+            runOnUiThread {
+                clearBusy()
+                if (networkLoadingStem == stem) networkLoadingStem = null
+                updateNetworkReport()
+                toast(
+                    if (t is OutOfMemoryError) "The phone ran out of memory loading the $label network. Build it again with a larger Simplify value."
+                    else "Could not read the $label network",
+                )
+            }
+        }) {
             val graph = buildNetworkGraph(dir, stem)
             runOnUiThread {
                 clearBusy()
@@ -4153,23 +5259,24 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
                     return@runOnUiThread
                 }
                 networks = networks + (stem to graph)
+                if (wantedNetworkStem != stem || isDestroyed) {
+                    updateNetworkReport()
+                    return@runOnUiThread
+                }
                 useLoadedNetwork(graph, stem)
                 if (!quiet && !navigating) toast("$label network loaded")
             }
-        }.start()
+        }
     }
 
     /** The network button a layer belongs to, so its own name is used in messages. */
-    private fun networkButtonForStem(stem: String): String = when {
-        stem.contains("access") || stem.contains("track") -> "net_b5"
-        stem.contains("road") || stem.contains("highway") -> "net_c4"
-        stem.contains("trail") -> "net_c5"
-        else -> ""
-    }
+    private fun networkButtonForStem(stem: String): String = org.gcap.core.nav.RoutableLayers.buttonForStem(stem, navMode)
 
     /** Point the router at an already-built graph and adopt it as the selected network. */
     private fun useLoadedNetwork(graph: org.gcap.core.nav.NetworkGraph, stem: String) {
+        android.util.Log.i("NavDiag", "routing now uses the $stem network (${graph.edges.size} edges)")
         selectedNetworkStem = stem
+        wantedNetworkStem = stem
         navRouter = org.gcap.core.nav.Router(graph)
         if (navigating) plotNavRoute()
         updateNetworkReport()
@@ -4182,17 +5289,28 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
      * Reading four small files per network is cheap next to building one, so this is
      * only done on the first load rather than on every pan.
      */
+    private var discoveringNetworks = false
+
     private fun loadSavedNetworks(dir: SafMapDir) {
-        if (networks.isNotEmpty() || networkLoadingStem != null) return
-        // Only the file names, which costs a few directory lookups. Nothing is rebuilt
-        // here: the map goes up straight away and the network it will route on arrives
-        // in the background. Loading one here froze the map for as long as the graph
-        // took, which on a large roads network was the whole startup.
-        discoverNetworks(dir)
-        updateNetworkReport()
-        if (availableStems.isEmpty()) return
-        val stem = defaultNetworkStem() ?: return
-        requestNetwork(dir, stem, quiet = true)
+        if (networks.isNotEmpty() || networkLoadingStem != null || discoveringNetworks) return
+        // Only the file names, but through the folder a cold listing per layer took 0.9 s here on the screen thread
+        // (right after every save, because a save empties the folder's cache), so it runs on a worker.
+        // Nothing is rebuilt: the map goes up straight away and the network it will route on arrives in the background.
+        discoveringNetworks = true
+        SafeWork.thread("discover-networks", { runOnUiThread { discoveringNetworks = false } }) {
+            val found = discoverNetworks(dir)
+            runOnUiThread {
+                discoveringNetworks = false
+                // another path may have loaded or started loading a network while this was listing
+                if (isDestroyed || networks.isNotEmpty() || networkLoadingStem != null) return@runOnUiThread
+                networkFilesByStem.clear()
+                networkFilesByStem.putAll(found)
+                updateNetworkReport()
+                if (availableStems.isEmpty()) return@runOnUiThread
+                val stem = defaultNetworkStem() ?: return@runOnUiThread
+                requestNetwork(dir, stem, quiet = true)
+            }
+        }
     }
 
     /** Refresh the network readout after the selected network changes. */
@@ -4259,119 +5377,218 @@ private fun optionDialog(title: String, message: String, options: List<Pair<Stri
 private fun verifyZone(dir: SafMapDir): org.gcap.core.nav.WorkingZone.Decision? =
         runCatching { decideZone(dir) }.getOrNull()
 
-private fun verifyLayers() {
+    /** What Verify layers found, ready to show. */
+    private class VerifyOutcome(val notes: List<String>, val summary: String, val extent: String, val crs: String)
+
+    private fun verifyLayers() {
         val dir = mapDir
         if (dir == null) { toast("Pick a folder first"); return }
-        toast("Checking layers\u2026")
-        Thread {
+        // Blocking, and counted: this reads every layer's header and .prj and can take a long while on a big folder,
+        // and a quiet toast let a second check start on top of the first.
+        ProgressRun.run(this, "Verify layers", "Listing the layers…", { reportStep ->
+            val shpCount = dir.listFiles().count { it.endsWith(".shp", true) }
+            val seen = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
             val source = object : LayerSource {
                 override fun listFiles(): List<String> = dir.listFiles()
-                override fun readHeader(name: String, maxBytes: Int): ByteArray? =
-                    dir.readHeader(name, maxBytes)
-                override fun readFile(name: String): ByteArray? = dir.readFile(name)
+                override fun readHeader(name: String, maxBytes: Int): ByteArray? {
+                    if (name.endsWith(".shp", true) && seen.add(name.lowercase())) {
+                        reportStep("Step 1 of 4: checking layer ${seen.size} of $shpCount\n${name.substringBeforeLast('.')}")
+                    }
+                    return dir.readHeader(name, maxBytes)
+                }
+                override fun readFile(name: String): ByteArray? {
+                    if (name.endsWith(".shp", true) && seen.add(name.lowercase())) {
+                        reportStep("Step 1 of 4: checking layer ${seen.size} of $shpCount\n${name.substringBeforeLast('.')}")
+                    }
+                    return dir.readFile(name)
+                }
             }
-            val report = try {
-                LayerVerifier(source, CrsClassifier { prj -> crsVerdict(prj) }).verify()
+            val report = LayerVerifier(source, CrsClassifier { prj -> crsVerdict(prj) }).verify()
+            reportStep("Step 2 of 4: coordinate systems")
+            val zone = try { verifyZone(dir) } catch (e: Exception) { null }
+            // CRS conflict detection
+            val conflicts = try {
+                val layerInputs = dir.listFiles().filter { it.endsWith(".shp", true) }.map { f ->
+                    val prj = prjFor(dir, f)
+                    f.substringBeforeLast('.') to crsVerdict(prj)
+                }
+                // Check for raster CRS conflicts
+                val rasterName = readProjectSettings(dir).basemapRaster
+                val rasterCrs = if (rasterName.isNotBlank()) {
+                    val rasterFile = dir.listFiles().firstOrNull { it.substringBeforeLast('.').equals(rasterName, true) && org.forestnav.app.map.ScaleLayerPolicy.isUnsupportedRaster(it) }
+                    rasterFile?.let { rf ->
+                        val prj = prjSidecarFor(dir, rf)
+                        // Classify using RasterCrs
+                        val md = mapOf("format" to "tiff")
+                        org.gcap.core.raster.RasterCrs.classify("tiff", md, prj, workingZone())
+                    }
+                } else null
+                org.gcap.core.verify.detectCrsConflicts(layerInputs, rasterCrs, rasterName.takeIf { it.isNotBlank() })
+            } catch (e: Exception) {
+                emptyList()
+            }
+
+            reportStep("Step 3 of 4: does the basemap line up with the layers")
+            // Raster-vector alignment check
+            val alignment = try {
+                val rasterName = readProjectSettings(dir).basemapRaster
+                val rasterFile = if (rasterName.isNotBlank()) {
+                    dir.listFiles().firstOrNull { it.substringBeforeLast('.').equals(rasterName, true) && org.forestnav.app.map.ScaleLayerPolicy.isUnsupportedRaster(it) }
+                } else null
+                val rasterBounds = rasterFile?.let { rf ->
+                    // Try to get bounds from GeoTiff
+                    val size = dir.sizeOf(rf)
+                    val pfd = if (size != null) dir.openRandomAccess(rf) else null
+                    if (size != null && pfd != null) {
+                        val bytes = org.forestnav.app.map.PfdByteSource(pfd, size)
+                        // opened here for a moment, so it is closed here
+                        try {
+                            val g = org.gcap.core.raster.GeoTiff.open(bytes, org.forestnav.app.map.AndroidJpegDecoder())
+                            g?.worldBounds()?.let { b ->
+                                org.gcap.core.verify.Bounds(b[0], b[1], b[2], b[3])
+                            }
+                        } finally {
+                            bytes.close()
+                        }
+                    } else null
+                }
+                // Vector bounds from layer bboxes
+                val vectorBounds = try {
+                    val bboxes = report.layers.mapNotNull { it.bbox }
+                    if (bboxes.isEmpty()) null
+                    else {
+                        var x0 = Double.MAX_VALUE; var y0 = Double.MAX_VALUE
+                        var x1 = -Double.MAX_VALUE; var y1 = -Double.MAX_VALUE
+                        for (b in bboxes) {
+                            x0 = minOf(x0, b[0]); y0 = minOf(y0, b[1])
+                            x1 = maxOf(x1, b[2]); y1 = maxOf(y1, b[3])
+                        }
+                        org.gcap.core.verify.Bounds(x0, y0, x1, y1)
+                    }
+                } catch (e: Exception) { null }
+                org.gcap.core.verify.checkRasterVectorAlignment(rasterBounds, vectorBounds)
             } catch (e: Exception) {
                 null
             }
-            val zone = try { verifyZone(dir) } catch (e: Exception) { null }
-            runOnUiThread {
-                if (report == null) { toast("Layer check failed"); return@runOnUiThread }
-                val notes = ArrayList(report.lines)
-                // The zone every coordinate is being put through, and where it came from.
-                // A zone assumed rather than read is the one thing that silently puts a
-                // whole project in the wrong place, so it is stated here and not left to
-                // be inferred from the absence of a complaint.
-                if (zone != null) {
-                    notes.add("")
-                    notes.add("Working zone: ${zone.describe()}")
+
+            reportStep("Step 4 of 4: writing the report")
+        val notes = ArrayList(report.lines)
+        // The zone every coordinate is being put through, and where it came from.
+        // A zone assumed rather than read is the one thing that silently puts a
+        // whole project in the wrong place, so it is stated here and not left to
+        // be inferred from the absence of a complaint.
+        if (zone != null) {
+            notes.add("")
+            notes.add("Working zone: ${zone.describe()}")
+        }
+        // Mixed CRS in one folder is worth saying out loud, but it is not an
+        // error and nothing is changed: reprojecting belongs in QGIS on a desktop.
+        // name every system present, not just the first: "UTM 10N and WGS84"
+        val systems = Regex("""\d+ layer\(s\) ([^;\n]+)""")
+            .findAll(report.crsNote).map { it.groupValues[1].trim() }
+            .filter { it.isNotEmpty() }.distinct().toList()
+        if (systems.size > 1) {
+            notes.add("")
+            notes.add("Heads up: this folder holds more than one coordinate system (${systems.joinToString(" and ")}).")
+            notes.add("Layers kept in degrees on purpose are used as they are.")
+            notes.add("To change one, reproject it in QGIS on a desktop.")
+        }
+        // Rasters the app cannot draw. Saying so is the whole point: an
+        // orthoimagery folder otherwise loads looking simply empty, and the
+        // natural conclusion is that the project is wrong rather than the format.
+        // Every raster in the folder, and what this app can do with it. A raster
+        // that cannot be drawn used to go unmentioned, so the map simply looked
+        // empty with no explanation.
+        val rasterEntries = probeEntries.ifEmpty {
+            probeRaster(dir, readProjectSettings(dir).basemapRaster, keepOpen = false).entries
+        }
+        if (rasterEntries.isNotEmpty()) {
+            notes.add("")
+            notes.add("Rasters in this folder:")
+            // Report the one actually being drawn, not the one named in the
+            // settings: if nothing was chosen the app still draws the first it
+            // can, and saying "available" for that one would be untrue.
+            val on = rasterName ?: readProjectSettings(dir).basemapRaster
+            for (e in rasterEntries) {
+                val mark = when {
+                    !e.renderable -> "not drawn"
+                    e.stem.equals(on, true) -> "shown as the basemap"
+                    else -> "available"
                 }
-                // Mixed CRS in one folder is worth saying out loud, but it is not an
-                // error and nothing is changed: reprojecting belongs in QGIS on a desktop.
-                // name every system present, not just the first: "UTM 10N and WGS84"
-                val systems = Regex("""\d+ layer\(s\) ([^;\n]+)""")
-                    .findAll(report.crsNote).map { it.groupValues[1].trim() }
-                    .filter { it.isNotEmpty() }.distinct().toList()
-                if (systems.size > 1) {
-                    notes.add("")
-                    notes.add("Heads up: this folder holds more than one coordinate system (${systems.joinToString(" and ")}).")
-                    notes.add("Layers kept in degrees on purpose are used as they are.")
-                    notes.add("To change one, reproject it in QGIS on a desktop.")
-                }
-                // Rasters the app cannot draw. Saying so is the whole point: an
-                // orthoimagery folder otherwise loads looking simply empty, and the
-                // natural conclusion is that the project is wrong rather than the format.
-                // Every raster in the folder, and what this app can do with it. A raster
-                // that cannot be drawn used to go unmentioned, so the map simply looked
-                // empty with no explanation.
-                val rasterEntries = probeEntries.ifEmpty {
-                    probeRaster(dir, readProjectSettings(dir).basemapRaster).entries
-                }
-                if (rasterEntries.isNotEmpty()) {
-                    notes.add("")
-                    notes.add("Rasters in this folder:")
-                    // Report the one actually being drawn, not the one named in the
-                    // settings: if nothing was chosen the app still draws the first it
-                    // can, and saying "available" for that one would be untrue.
-                    val on = rasterName ?: readProjectSettings(dir).basemapRaster
-                    for (e in rasterEntries) {
-                        val mark = when {
-                            !e.renderable -> "not drawn"
-                            e.stem.equals(on, true) -> "shown as the basemap"
-                            else -> "available"
-                        }
-                        notes.add("  ${e.stem}: $mark, ${e.reason}")
-                    }
-                    val unusable = rasterEntries.filter { !it.renderable }
-                    if (unusable.isNotEmpty()) {
-                        notes.add("")
-                        notes.add(
-                            "${unusable.size} raster(s) cannot be drawn by this app. " +
-                                "The files are untouched and open normally in QGIS.",
-                        )
-                        notes.add("Choose a different basemap in Layer settings.")
-                    }
-                    // Say what to do about it on a desktop, since that is the only place
-                    // a raster can be changed. Written as steps, not as jargon.
-                    notes.add("")
-                    notes.add("Preparing a raster for this app in QGIS:")
-                    notes.add("  1. GeoTIFF only (.tif). Other formats are ignored.")
-                    notes.add("  2. It must carry a coordinate system. In QGIS: Layer >")
-                    notes.add("     Properties > Source > Assign or Generate Spatial Reference,")
-                    notes.add("     choosing the same one as the rest of the project")
-                    notes.add("     (NAD83 / UTM zone 10N for this project). A file with no")
-                    notes.add("     coordinate system cannot be placed on the map.")
-                    notes.add("  3. Compression must be None, Deflate or LZW. JPEG is read,")
-                    notes.add("     but old-style JPEG (compression 6) and JPEG 2000")
-                    notes.add("     (34712) are not. To change it, convert once on a desktop:")
-                    notes.add("       gdal_translate -co COMPRESS=DEFLATE in.tif out.tif")
-                    notes.add("  4. Overlapping rasters are not stacked: one basemap is shown")
-                    notes.add("     at a time. Turn one on in Layer settings.")
-                    notes.add("  5. Keep the resolution sensible. A 18121 x 13145 image at")
-                    notes.add("     1 m covers a large area and is slow to draw on a phone;")
-                    notes.add("     2-5 m is usually enough for fieldwork.")
-                }
-                // What Start map stays quiet about, listed here so it can actually be read:
-                // which layers are in degrees on purpose, and any zone that differs.
-                scanProject(dir)?.takeIf { it.messages().isNotEmpty() }?.let { scan ->
-                    notes.add("")
-                    notes.add("Coordinate systems, layer by layer:")
-                    notes.addAll(scan.messages().map { "  " + it })
-                }
-                val cfg = settings()
-                // The spreadsheet sheets are gone; the project's own file is the
-                // single source of truth. Name it so it is obvious where a setting
-                // came from and what to edit.
-                val ps = readProjectSettings(dir)
-                notes.add("")
-                notes.add("Settings come from this project's mirshp.json. There is no spreadsheet.")
-                if (ps.basemapRaster.isNotBlank()) {
-                    notes.add("Basemap raster: ${ps.basemapRaster}")
-                }
-                showVerifyReport(notes, report.summary, report.extentNote, report.crsNote)
+                notes.add("  ${e.stem}: $mark, ${e.reason}")
             }
-        }.start()
+            val unusable = rasterEntries.filter { !it.renderable }
+            if (unusable.isNotEmpty()) {
+                notes.add("")
+                notes.add(
+                    "${unusable.size} raster(s) cannot be drawn by this app. " +
+                        "The files are untouched and open normally in QGIS.",
+                )
+                notes.add("Choose a different basemap in Layer settings.")
+            }
+            // Say what to do about it on a desktop, since that is the only place
+            // a raster can be changed. Written as steps, not as jargon.
+            notes.add("")
+            notes.add("Preparing a raster for this app in QGIS:")
+            notes.add("  1. GeoTIFF only (.tif). Other formats are ignored.")
+            notes.add("  2. It must carry a coordinate system. In QGIS: Layer >")
+            notes.add("     Properties > Source > Assign or Generate Spatial Reference,")
+            notes.add("     choosing the same one as the rest of the project")
+            notes.add("     (NAD83 / UTM zone 10N for this project). A file with no")
+            notes.add("     coordinate system cannot be placed on the map.")
+            notes.add("  3. Compression must be None, Deflate or LZW. JPEG is read,")
+            notes.add("     but old-style JPEG (compression 6) and JPEG 2000")
+            notes.add("     (34712) are not. To change it, convert once on a desktop:")
+            notes.add("       gdal_translate -co COMPRESS=DEFLATE in.tif out.tif")
+            notes.add("  4. Overlapping rasters are not stacked: one basemap is shown")
+            notes.add("     at a time. Turn one on in Layer settings.")
+            notes.add("  5. Keep the resolution sensible. A 18121 x 13145 image at")
+            notes.add("     1 m covers a large area and is slow to draw on a phone;")
+            notes.add("     2-5 m is usually enough for fieldwork.")
+        }
+        // What Start map stays quiet about, listed here so it can actually be read:
+        // which layers are in degrees on purpose, and any zone that differs.
+        scanProject(dir)?.takeIf { it.messages().isNotEmpty() }?.let { scan ->
+            notes.add("")
+            notes.add("Coordinate systems, layer by layer:")
+            notes.addAll(scan.messages().map { "  " + it })
+        }
+        val cfg = settings()
+        // The spreadsheet sheets are gone; the project's own file is the
+        // single source of truth. Name it so it is obvious where a setting
+        // came from and what to edit.
+        val ps = readProjectSettings(dir)
+        notes.add("")
+        notes.add("Settings come from this project's mirshp.json. There is no spreadsheet.")
+        if (ps.basemapRaster.isNotBlank()) {
+            notes.add("Basemap raster: ${ps.basemapRaster}")
+        }
+        if (demNote.isNotBlank()) notes.add(demNote)
+        // Add CRS conflicts to notes
+        if (conflicts.isNotEmpty()) {
+            notes.add("")
+            notes.add("=== CRS CONFLICTS ===")
+            for (c in conflicts) {
+                notes.add("${if (c.isInfo) "[INFO]" else "[!!]"} ${c.message}")
+            }
+        }
+        // Raster-vector alignment
+        if (alignment != null) {
+            notes.add("")
+            notes.add("=== RASTER-VECTOR ALIGNMENT ===")
+            notes.add("[${alignment.status}] ${alignment.message}")
+        }
+            VerifyOutcome(notes, report.summary, report.extentNote, report.crsNote)
+        }) { result ->
+            val out = result.getOrNull()
+            if (out == null) {
+                val err = result.exceptionOrNull()
+                toast(
+                    if (err is OutOfMemoryError) "Layer check failed: the phone ran out of memory"
+                    else "Layer check failed: ${err?.javaClass?.simpleName ?: "unknown problem"}",
+                )
+            } else showVerifyReport(out.notes, out.summary, out.extent, out.crs)
+        }
     }
 
     /** Bridge the app's CRS classifier to the verifier's shape. */
@@ -4381,6 +5598,8 @@ private fun verifyLayers() {
             Utm.Crs.UTM_METERS -> CrsVerdict("UTM", c.utmZone, recognised = true)
             Utm.Crs.WGS84_DEGREES -> CrsVerdict("WGS84", 0, recognised = true, geographic = true)
             Utm.Crs.ALBERS -> CrsVerdict("Albers", 0, recognised = true)
+            Utm.Crs.LAMBERT -> CrsVerdict("Lambert", 0, recognised = true)
+            Utm.Crs.MERCATOR -> CrsVerdict("Web Mercator", 0, recognised = true)
             Utm.Crs.OTHER -> CrsVerdict("?", 0, recognised = false)
         }
     }
@@ -4401,7 +5620,7 @@ private fun verifyLayers() {
             textSize = 11f
             typeface = android.graphics.Typeface.MONOSPACE
         })
-        android.app.AlertDialog.Builder(this)
+        StyledBuilder(this)
             .setTitle("Verify layers")
             .setView(scroll)
             .setPositiveButton("Close", null)
@@ -4442,12 +5661,11 @@ private fun verifyLayers() {
      * the old value and it looked as though the tap had done nothing.
      */
     private fun refreshSettingsIfOpen() {
-        if (settingsDialog?.isShowing != true) return
+        if (settingsDialog?.isShowing != true || settingsHidden) return
         // Cosmetic refresh only. If anything here goes wrong the setting has already
         // been applied, so losing the screen rebuild is far better than a crash.
         runCatching {
             settingsScrollY = findSettingsScroller()?.scrollY ?: 0
-            settingsDialog?.dismiss()
             showSettings()
         }.onFailure {
             android.util.Log.w("ForestNav", "settings refresh failed", it)
@@ -4481,13 +5699,15 @@ private fun verifyLayers() {
                 Utm.Crs.UTM_METERS -> "UTM ${c.utmZone}N"
                 Utm.Crs.WGS84_DEGREES -> "WGS84 degrees"
                 Utm.Crs.ALBERS -> "Albers"
+                Utm.Crs.LAMBERT -> "Lambert"
+                Utm.Crs.MERCATOR -> "Web Mercator"
                 Utm.Crs.OTHER -> "unrecognised"
                 null -> "no .prj"
             }
             val tick = if (st.equals(chosen, true)) "* " else "  "
             "$tick$st  ($what)"
         }.toTypedArray()
-        android.app.AlertDialog.Builder(this)
+        StyledBuilder(this)
             .setTitle("Default CRS (project coordinate system)")
             .setItems(labels) { d, which ->
                 val picked = options[which]
@@ -4557,7 +5777,7 @@ private fun verifyLayers() {
             OrientationMode.WAYPOINT_UP,
         )
         val checked = modes.indexOf(orientation.mode)
-        android.app.AlertDialog.Builder(this)
+        StyledBuilder(this)
             .setTitle("Map up")
             .setSingleChoiceItems(modes.map { mapUpName(it) }.toTypedArray(), checked) { d, which ->
                 orientation.mode = modes[which]
@@ -4596,32 +5816,76 @@ private fun verifyLayers() {
         get() = if (resources.configuration.smallestScreenWidthDp >= 600) 1.7f * 1.3f else 1.7f
 
     private fun commandButton(cmd: Command) = android.widget.Button(this).apply {
-        text = cmd.label
+        // A line break is allowed after each underscore, so "Stop_Navigating" wraps as
+        // "Stop_ / Navigating" instead of splitting inside a word. Nothing else changes.
+        text = cmd.label.replace("_", "_\u200B")
         isAllCaps = false
-        textSize = 9f
+        // Text grows as far as it can while staying inside the button (never cut off).
+        // One line, except the three long labels that may take two rows.
+        maxLines = if (cmd.label.contains('\n') || listOf("Stop_Navigating", "Record track")
+                .any { it.equals(cmd.label, true) }) 2 else 1
+        setAutoSizeTextTypeUniformWithConfiguration(8, 22, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
         minHeight = 0
         minimumHeight = 0
         setPadding(1, 1, 1, 1)
         isEnabled = cmd.action != null
         alpha = if (isEnabled) 1f else 0.35f
-        // Three kinds of button, told apart by colour so the right one is easy to hit:
-        //   commands (start/save/stop/exit) : black on orange
-        //   Navigate                          : black on light green, blue border
-        //   everything else that runs something: black on yellow, red border
+        // Colours aligned with ShpPointCap's Palette so both apps read the same way.
         val fill: Int
         val border: Int
+        val textColor: Int
         when {
-            cmd.command -> { fill = 0xFFFF8C00.toInt(); border = 0xFF8A3D00.toInt() }
-            cmd.label.equals("Navigate", true) -> { fill = 0xFFA5D6A7.toInt(); border = 0xFF1565C0.toInt() }
-            cmd.action != null -> { fill = 0xFFFFD400.toInt(); border = 0xFFD32F2F.toInt() }
-            else -> { fill = 0xFF6B7280.toInt(); border = 0xFF374151.toInt() }
+            // Add point: red on dark blue, white text (stands out in a hurry).
+            cmd.label.equals("Add point", true) -> {
+                fill = 0xFFC62828.toInt(); border = 0xFFFFD54F.toInt(); textColor = 0xFFFFFFFF.toInt()
+            }
+            // The stop half of a shared start/stop cell: light yellow on dark red, light blue border.
+            cmd.on -> {
+                fill = 0xFF8B0000.toInt(); border = 0xFF81D4FA.toInt(); textColor = 0xFFFFF59D.toInt()
+            }
+            // Pan and Centre me are icons on a light face; locked, Centre me turns amber.
+            cmd.id == "pan" -> { fill = 0xFFE3F2FD.toInt(); border = 0xFF1565C0.toInt(); textColor = 0xFF000000.toInt() }
+            cmd.id == "centre_me" -> {
+                fill = if (centreLocked) 0xFFFFB300.toInt() else 0xFFE3F2FD.toInt()
+                border = 0xFF1565C0.toInt(); textColor = 0xFF000000.toInt()
+            }
+            cmd.id == "stop_navigating" -> { fill = 0xFFFFFFFF.toInt(); border = 0xFF8B0000.toInt(); textColor = 0xFFFFFFFF.toInt() }
+            // Start / Record track: light green (lime) on black text.
+            cmd.label.equals("Start map", true) || cmd.label.equals("Start edit", true) ||
+                    cmd.label.equals("Record track", true) -> {
+                fill = 0xFFC5E1A5.toInt(); border = 0xFF558B2F.toInt(); textColor = 0xFF000000.toInt()
+            }
+            // Settings / Layer settings: light blue.
+            cmd.label.equals("Settings", true) || cmd.label.equals("Layer settings", true) -> {
+                fill = 0xFF90CAF9.toInt(); border = 0xFF1565C0.toInt(); textColor = 0xFF000000.toInt()
+            }
+            // Zoom + / Zoom -: light blue.
+            cmd.label.startsWith("Zoom", true) -> {
+                fill = 0xFF90CAF9.toInt(); border = 0xFF1565C0.toInt(); textColor = 0xFF000000.toInt()
+            }
+            // Stop Navigating: pink.
+            cmd.label.equals("Stop_Navigating", true) -> {
+                fill = 0xFFF8BBD0.toInt(); border = 0xFFC2185B.toInt(); textColor = 0xFF000000.toInt()
+            }
+            // Navigate: light green with blue border (ForestNavigator-specific).
+            cmd.label.equals("Navigate", true) -> {
+                fill = 0xFFA5D6A7.toInt(); border = 0xFF1565C0.toInt(); textColor = 0xFF000000.toInt()
+            }
+            // Commands (start/save/stop/exit): orange on black.
+            cmd.command -> { fill = 0xFFFF8C00.toInt(); border = 0xFF8A3D00.toInt(); textColor = 0xFF000000.toInt() }
+            // Everything else that runs something: yellow on black, red border.
+            cmd.action != null -> { fill = 0xFFFFD400.toInt(); border = 0xFFD32F2F.toInt(); textColor = 0xFF000000.toInt() }
+            else -> { fill = 0xFF6B7280.toInt(); border = 0xFF374151.toInt(); textColor = 0xFF000000.toInt() }
         }
-        setTextColor(0xFF000000.toInt())
-        background = android.graphics.drawable.GradientDrawable().apply {
+        setTextColor(textColor)
+        backgroundTintList = null
+        val face = android.graphics.drawable.GradientDrawable().apply {
             setColor(fill)
             setStroke((2 * density).toInt().coerceAtLeast(2), border)
         }
+        background = face
         setOnClickListener { cmd.action?.invoke() }
+        contentDescription = cmd.label
         // Main-page buttons were only one text line tall, which made the right one hard to
         // hit on a phone. Make them 1.7 times their natural height.
         measure(
@@ -4629,23 +5893,89 @@ private fun verifyLayers() {
             android.view.View.MeasureSpec.UNSPECIFIED,
         )
         minimumHeight = (measuredHeight * MAIN_BUTTON_HEIGHT_SCALE).toInt()
+        val icon = when (cmd.id) {
+            "pan" -> R.drawable.ic_pan_hand
+            "centre_me" -> R.drawable.ic_locate_me
+            "stop_navigating" -> R.drawable.ic_stop_sign
+            else -> null
+        }
+        if (icon != null) {
+            val side = (minimumHeight * if (cmd.id == "stop_navigating") 0.95f else 0.8f).toInt()
+            background = android.graphics.drawable.LayerDrawable(arrayOf(face, getDrawable(icon)!!)).apply {
+                setLayerSize(1, side, side)
+                setLayerGravity(1, android.view.Gravity.CENTER)
+            }
+            // setText on a measured button with no layout params yet throws on Android 9
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setAutoSizeTextTypeWithDefaults(android.widget.TextView.AUTO_SIZE_TEXT_TYPE_NONE)
+            maxLines = 1
+            if (cmd.id == "stop_navigating") {
+                text = "STOP"
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, side * 0.22f)
+            } else {
+                text = ""
+            }
+            return@apply
+        }
+        // Labels are set to a share of the size that fitted them: ROAD, TRAIL and ACCESS 80%,
+        // Zoom + and Zoom − 90%, and any label of 7 characters or more 90%. The fitted size
+        // is read once, after the first layout, then kept fixed.
+        val shrink = when {
+            listOf("ROAD", "TRAIL", "ACCESS").any { it.equals(cmd.label, true) } -> 0.8f
+            cmd.label.startsWith("Zoom") -> 0.9f
+            cmd.label.length >= 7 -> 0.9f
+            else -> 1f
+        }
+        if (shrink != 1f) {
+            addOnLayoutChangeListener(object : android.view.View.OnLayoutChangeListener {
+                override fun onLayoutChange(
+                    v: android.view.View, l: Int, t: Int, r: Int, b: Int,
+                    oldL: Int, oldT: Int, oldR: Int, oldB: Int,
+                ) {
+                    v.removeOnLayoutChangeListener(this)
+                    val btn = v as android.widget.Button
+                    val fitted = btn.textSize
+                    btn.setAutoSizeTextTypeWithDefaults(android.widget.TextView.AUTO_SIZE_TEXT_TYPE_NONE)
+                    btn.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, fitted * shrink)
+                }
+            })
+        }
     }
 
     private fun gridParams(index: Int) = android.widget.GridLayout.LayoutParams().apply {
         width = 0
         height = android.widget.GridLayout.LayoutParams.WRAP_CONTENT
-        columnSpec = android.widget.GridLayout.spec(index % MainGrid.COLUMNS, 1f)
-        rowSpec = android.widget.GridLayout.spec(index / MainGrid.COLUMNS)
-        setMargins(1, 1, 1, 1)
+        // FILL: each button stretches to its whole cell, so there are no gaps.
+        columnSpec = android.widget.GridLayout.spec(index % MainGrid.COLUMNS, android.widget.GridLayout.FILL, 1f)
+        rowSpec = android.widget.GridLayout.spec(index / MainGrid.COLUMNS, android.widget.GridLayout.FILL)
+        setMargins(0, 0, 0, 0)
+    }
+
+    /**
+     * The main-page buttons. Every button in a row gets the same height, so the rows
+     * line up. The rows above the last one are 10% shorter; the last row keeps full height.
+     */
+    private fun mainGridButtons(): List<android.widget.Button> {
+        val buttons = commands.map { c ->
+            commandButton(c).also {
+                if (c.hidden) {
+                    it.visibility = android.view.View.INVISIBLE
+                    it.isEnabled = false
+                }
+            }
+        }
+        val uniform = buttons.maxOf { it.minimumHeight }
+        val lastRow = (buttons.size - 1) / MainGrid.COLUMNS
+        buttons.forEachIndexed { i, b ->
+            b.minimumHeight = if (i / MainGrid.COLUMNS == lastRow) uniform else (uniform * 0.9f).toInt()
+        }
+        return buttons
     }
 
     /** Step to the next finer or coarser conventional scale. */
     private fun stepZoom(finer: Boolean) {
-        val ladder = SCALE_LADDER
-        val i = ladder.indexOfFirst { it >= mapView.scaleDenominator }
-            .let { if (it < 0) ladder.size - 1 else it }
-        val j = (i + if (finer) -1 else 1).coerceIn(0, ladder.size - 1)
-        mapView.scaleDenominator = ladder[j]
+        mapView.scaleDenominator = org.gcap.core.nav.ZoomLadder.step(mapView.scaleDenominator, finer)
         loadViewport(false)
         updateOverlays()
     }
@@ -4679,103 +6009,128 @@ private fun verifyLayers() {
      * Layer and field come from the spreadsheet, so the same button searches Ground_Call
      * in one project and something else in the next.
      */
+    private class GoToRead(val layer: String, val field: String, val shp: String?, val labels: List<String>, val ps: org.gcap.core.nav.ProjectSettingsMirror)
+
     private fun goTo() {
         val dir = mapDir ?: run { toast("Load the project folder first."); return }
         val cfg = settings()
-        // A layer chosen in Settings wins over the spreadsheet default.
-        val ps = readProjectSettings(dir)
-        val goToLayer = ps.goToLayer.ifBlank { cfg.goToLayer }
-        val goToField = ps.goToField.ifBlank { cfg.goToField }
-        val shp = org.forestnav.app.map.MobWriter.shpName(dir, goToLayer)
-        if (shp == null) {
-            toast("$goToLayer.shp is not in this project. Set the Go to… layer in Settings.")
-            return
-        }
-        val labels = fieldLabels(dir, shp, goToField)
-        if (labels.isEmpty()) {
-            // Either the layer is empty or the field is the wrong one. Both are fixed the
-            // same way, so offer the picker instead of a dead end.
-            android.app.AlertDialog.Builder(this)
-                .setTitle("Nothing to go to")
-                .setMessage(
-                    "$goToLayer.shp has no values in \"$goToField\". " +
-                        "Choose a different layer and field?"
-                )
-                .setPositiveButton("Choose") { _, _ ->
-                    pickLayerThenField("Go to", pointLayerNames(dir), dir, goToLayer, goToField) { l, f ->
-                        writeProjectSettings(dir, ps.copy(goToLayer = l, goToField = f))
-                        toast("Go to now $l.$f")
-                        goTo()
+        // The Go to layer's whole table is read to list the places in it, which over the folder is slow for a big
+        // layer; it runs behind a box and the list is shown from what was read.
+        ProgressRun.run(this, "Go to…", "Reading the Go to layer…", { _ ->
+            // A layer chosen in Settings wins over the spreadsheet default.
+            val ps = readProjectSettings(dir)
+            val goToLayer = ps.goToLayer.ifBlank { cfg.goToLayer }
+            val goToField = ps.goToField.ifBlank { cfg.goToField }
+            val shp = org.forestnav.app.map.MobWriter.shpName(dir, goToLayer)
+            GoToRead(goToLayer, goToField, shp, if (shp == null) emptyList() else fieldLabels(dir, shp, goToField), ps)
+        }) { result ->
+            val read = result.getOrNull()
+            if (read == null) {
+                toast("Go to… could not read the layer: ${result.exceptionOrNull()?.javaClass?.simpleName ?: "unknown problem"}")
+                return@run
+            }
+            val goToLayer = read.layer
+            val goToField = read.field
+            val ps = read.ps
+            val shp = read.shp
+            if (shp == null) {
+                toast("$goToLayer.shp is not in this project. Set the Go to… layer in Settings.")
+                return@run
+            }
+            val labels = read.labels
+            if (labels.isEmpty()) {
+                // Either the layer is empty or the field is the wrong one. Both are fixed the
+                // same way, so offer the picker instead of a dead end.
+                StyledBuilder(this)
+                    .setTitle("Nothing to go to")
+                    .setMessage(
+                        "$goToLayer.shp has no values in \"$goToField\". " +
+                            "Choose a different layer and field?"
+                    )
+                    .setPositiveButton("Choose") { _, _ ->
+                        withPointLayers(dir) { layers ->
+                            pickLayerThenField("Go to", layers, dir, goToLayer, goToField) { l, f ->
+                                writeProjectSettings(dir, ps.copy(goToLayer = l, goToField = f))
+                                toast("Go to now $l.$f")
+                                goTo()
+                            }
+                        }
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+                return@run
+            }
+            StyledBuilder(this)
+                .setTitle("Go to… $goToLayer")
+                .setItems(labels.toTypedArray()) { _, which ->
+                    centreOnEntry(dir, cfg.copy(goToLayer = goToLayer, goToField = goToField), shp, labels[which])
+                }
+                .setNeutralButton("Change field") { _, _ ->
+                    withPointLayers(dir) { layers ->
+                        pickLayerThenField("Go to", layers, dir, goToLayer, goToField) { l, f ->
+                            writeProjectSettings(dir, ps.copy(goToLayer = l, goToField = f))
+                            toast("Go to now $l.$f")
+                        }
                     }
                 }
                 .setNegativeButton("Cancel", null)
                 .show()
-            return
         }
-        android.app.AlertDialog.Builder(this)
-            .setTitle("Go to… $goToLayer")
-            .setItems(labels.toTypedArray()) { _, which ->
-                centreOnEntry(dir, cfg.copy(goToLayer = goToLayer, goToField = goToField), shp, labels[which])
-            }
-            .setNeutralButton("Change field") { _, _ ->
-                pickLayerThenField("Go to", pointLayerNames(dir), dir, goToLayer, goToField) { l, f ->
-                    writeProjectSettings(dir, ps.copy(goToLayer = l, goToField = f))
-                    toast("Go to now $l.$f")
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
     }
 
     private fun centreOnEntry(
         dir: SafMapDir, cfg: NavSettings, shp: String, label: String,
     ) {
         val stem = shp.substringBeforeLast('.')
-        fun sidecar(ext: String): ByteArray? {
-            val hit = dir.listFiles().firstOrNull {
-                it.substringBeforeLast('.').equals(stem, true) && it.endsWith(".$ext", true)
-            } ?: return null
-            return dir.readFile(hit)
+        // The layer's points and table are read whole to find one entry; that read happens behind a box.
+        ProgressRun.run(this, "Go to…", "Finding $label…", { _ ->
+            fun sidecar(ext: String): ByteArray? {
+                val hit = dir.listFiles().firstOrNull {
+                    it.substringBeforeLast('.').equals(stem, true) && it.endsWith(".$ext", true)
+                } ?: return null
+                return dir.readFile(hit)
+            }
+            val shpBytes = sidecar("shp")
+            val dbfBytes = sidecar("dbf")
+            if (shpBytes == null || dbfBytes == null) return@run "${shp} could not be read."
+            val idx = org.gcap.core.PointStore.indexOf(dbfBytes, cfg.goToField, label)
+            val raw = (if (idx >= 0) org.gcap.core.PointStore.coordAt(shpBytes, idx) else null)
+                ?: return@run "$label was not found in ${cfg.goToLayer}.shp."
+            val z = org.gcap.core.PointStore.elevationAt(shpBytes, dbfBytes, idx)
+            // A layer may store degrees while the map is in working-zone metres. Centring on
+            // the raw numbers put the map thousands of kilometres away, so project first.
+            val layerCrs = Utm.classify(prjFor(dir, shp))
+            val c = if (layerCrs.kind == Utm.Crs.UTM_METERS) {
+                raw
+            } else {
+                // shapefile order is x=longitude, y=latitude
+                val (easting, northing) = Utm.wgs84ToUtmZone(raw[1], raw[0], workingZone())
+                doubleArrayOf(easting, northing)
+            }
+            if (!c.all { it.isFinite() }) "$label is not at a usable position." else if (z == null) c else doubleArrayOf(c[0], c[1], z)
+        }) { result ->
+            val found = result.getOrNull()
+            if (found is String) { toast(found); return@run }
+            val c = found as? DoubleArray
+            if (c == null) {
+                toast("Go to… could not read the layer: ${result.exceptionOrNull()?.javaClass?.simpleName ?: "unknown problem"}")
+                return@run
+            }
+            follow = false
+            mapView.centerE = c[0]
+            mapView.centerN = c[1]
+            // fixed on purpose: the user picks a scale they know, so it is not carried over
+            mapView.scaleDenominator = GO_TO_SCALE
+            goToPinned = true
+            navPlan.setDestination(label, c[0], c[1],
+                org.gcap.core.nav.NavigationPlan.Destination.Origin.GO_TO,
+                z = c.getOrNull(2) ?: Double.NaN)
+            lastGoToDest = navPlan.destination
+            loadViewport(false)
+            relayout()
+            updateOverlays()
+            toast("Centred on $label at 1:${GO_TO_SCALE}")
         }
-        val shpBytes = sidecar("shp")
-        val dbfBytes = sidecar("dbf")
-        if (shpBytes == null || dbfBytes == null) {
-            toast("${shp} could not be read.")
-            return
-        }
-        val idx = org.gcap.core.PointStore.indexOf(dbfBytes, cfg.goToField, label)
-        val raw = if (idx >= 0) org.gcap.core.PointStore.coordAt(shpBytes, idx) else null
-        if (raw == null) {
-            toast("$label was not found in ${cfg.goToLayer}.shp.")
-            return
-        }
-        // A layer may store degrees while the map is in working-zone metres. Centring on
-        // the raw numbers put the map thousands of kilometres away, so project first.
-        val layerCrs = Utm.classify(prjFor(dir, shp))
-        val c = if (layerCrs.kind == Utm.Crs.UTM_METERS) {
-            raw
-        } else {
-            // shapefile order is x=longitude, y=latitude
-            val (easting, northing) = Utm.wgs84ToUtmZone(raw[1], raw[0], workingZone())
-            doubleArrayOf(easting, northing)
-        }
-        if (!c.all { it.isFinite() }) {
-            toast("$label is not at a usable position.")
-            return
-        }
-        follow = false
-        mapView.centerE = c[0]
-        mapView.centerN = c[1]
-        // fixed on purpose: the user picks a scale they know, so it is not carried over
-        mapView.scaleDenominator = GO_TO_SCALE
-        goToPinned = true
-        navPlan.setDestination(label, c[0], c[1],
-            org.gcap.core.nav.NavigationPlan.Destination.Origin.GO_TO)
-        lastGoToDest = navPlan.destination
-        loadViewport(false)
-        relayout()
-        updateOverlays()
-        toast("Centred on $label at 1:${GO_TO_SCALE}")
     }
 
     /** The scale Go to… always uses. */
@@ -4787,6 +6142,7 @@ private fun verifyLayers() {
 
     /** The edit in progress, or null. */
     private var editSession: org.forestnav.app.map.EditSession? = null
+        set(v) { val changed = (field == null) != (v == null); field = v; if (changed) refreshCommands() }
 
     /** True once Add point has been pressed and the next map tap is a new point. */
     private var addArmed = false
@@ -4870,7 +6226,7 @@ private fun verifyLayers() {
         addArmed = false
         val field = s.field
         val input = android.widget.EditText(this)
-        android.app.AlertDialog.Builder(this)
+        StyledBuilder(this)
             .setTitle("Name this point")
             .setMessage("Writes to $field in ${s.layer}.shp")
             .setView(input)
@@ -4917,39 +6273,58 @@ private fun verifyLayers() {
 
     private fun saveLineCuts(cuts: org.forestnav.app.map.LineEditSession) {
         val dir = mapDir ?: run { toast("Load the project folder first."); return }
-        setBusy("Cutting")
-        Thread {
-            val outcome = runCatching { cuts.commit(dir) }
-                .getOrElse { e ->
-                    runOnUiThread { clearBusy(); toast("Could not cut: ${e.message}") }
-                    return@Thread
+        val layers = cuts.layers.toList()
+        // Blocking: this rewrites a road layer, and a second Save while the first is still writing is the way to get
+        // the same cut applied twice or two writes landing on one file.
+        ProgressRun.run(
+            this, "Saving cuts",
+            "Cutting ${cuts.count} cut(s) in ${layers.size} layer(s):\n${layers.joinToString(", ")}",
+            { report ->
+                var done = 0
+                val outcome = cuts.commit(dir) { stem ->
+                    done++
+                    report("Layer $done of ${layers.size} written: $stem")
                 }
-            // Logged as well as shown: a toast is gone before anyone can read it, and a cut
-            // that fails to write while clearing its banner is the failure most likely to
-            // cost a road in the field.
-            android.util.Log.i(
-                "ForestNav",
-                "CUTSAVE written=${outcome.written}/${outcome.attempted} " +
-                    "failed=${outcome.failed} :: ${outcome.messages.joinToString("; ")}",
-            )
-            runOnUiThread {
-                clearBusy()
-                cancelCut(discard = true)
-                // A dialog, not a toast: a failed cut must stay on screen until read, because
-                // the layer is the one thing that cannot be recovered from a mistake here.
-                android.app.AlertDialog.Builder(this)
-                    .setTitle(
-                        if (outcome.failed == 0) "Cuts saved" else "Some cuts were NOT saved",
-                    )
+                // Logged as well as shown: a toast is gone before anyone can read it, and a cut
+                // that fails to write while clearing its banner is the failure most likely to
+                // cost a road in the field.
+                android.util.Log.i(
+                    "ForestNav",
+                    "CUTSAVE written=${outcome.written}/${outcome.attempted} " +
+                        "failed=${outcome.failed} :: ${outcome.messages.joinToString("; ")}",
+                )
+                outcome
+            },
+        ) { result ->
+            val outcome = result.getOrNull()
+            if (outcome == null) {
+                // the cuts stay staged: nothing was reported written, so nothing is thrown away
+                StyledBuilder(this)
+                    .setTitle("Cuts NOT saved")
                     .setMessage(
-                        "${outcome.written} of ${outcome.attempted} cut(s) written.\n\n" +
-                            outcome.messages.joinToString("\n"),
+                        (if (result.exceptionOrNull() is OutOfMemoryError) "The phone ran out of memory. "
+                        else "${result.exceptionOrNull()?.message ?: result.exceptionOrNull()?.javaClass?.simpleName}. ") +
+                            "The cuts are still staged; try Save edits again.",
                     )
                     .setPositiveButton("OK", null)
                     .show()
-                loadViewport(true)
+                return@run
             }
-        }.start()
+            cancelCut(discard = true)
+            // A dialog, not a toast: a failed cut must stay on screen until read, because
+            // the layer is the one thing that cannot be recovered from a mistake here.
+            StyledBuilder(this)
+                .setTitle(
+                    if (outcome.failed == 0) "Cuts saved" else "Some cuts were NOT saved",
+                )
+                .setMessage(
+                    "${outcome.written} of ${outcome.attempted} cut(s) written.\n\n" +
+                        outcome.messages.joinToString("\n"),
+                )
+                .setPositiveButton("OK", null)
+                .show()
+            loadViewport(true)
+        }
     }
 
     private fun saveEdits() {
@@ -4984,7 +6359,7 @@ private fun verifyLayers() {
             toast("Editing stopped")
             return
         }
-        android.app.AlertDialog.Builder(this)
+        StyledBuilder(this)
             .setTitle("Unsaved points")
             .setMessage("${s.count} point(s) not yet written to ${s.layer}.shp")
             .setPositiveButton("Save and stop") { _, _ -> saveEditsThenStop() }
@@ -5027,9 +6402,10 @@ private fun verifyLayers() {
      * which is the one outcome an edit mode must never produce.
      */
     private fun exitApp() {
+        if (TrackSession.isRecording) { askSaveTrackThenExit(); return }
         val s = editSession
         if (s != null && s.dirty) {
-            android.app.AlertDialog.Builder(this)
+            StyledBuilder(this)
                 .setTitle("Unsaved points")
                 .setMessage("${s.count} point(s) not yet written to ${s.layer}.shp. Save before closing?")
                 .setPositiveButton("Save and exit") { _, _ -> saveEditsThen { stopEverything(); finish() } }
@@ -5059,13 +6435,13 @@ private fun verifyLayers() {
 
     /** Stop recording, navigation and GPS before the activity goes away. */
     private fun stopEverything() {
-        if (trackRecorder?.recording == true) {
-            val n = trackRecorder!!.count
-            trackRecorder!!.stop()
-            toast("Recording stopped with $n point(s) - not saved")
+        // net under Exit's prompt: a recording reaching here by any other path is kept on disk, not thrown away
+        if (TrackSession.state != TrackSession.State.IDLE) {
+            val n = TrackSession.recorder?.count ?: 0
+            TrackSession.endKeepingJournal()
+            toast("Recording stopped with $n point(s) - it will be offered for saving next time")
         }
-        trackRecorder?.stop()
-        trackRecorder = null
+        runCatching { stopService(Intent(this, TrackRecordingService::class.java)) }
         editSession = null
         addArmed = false
         autoSaver = null
@@ -5085,80 +6461,218 @@ private fun verifyLayers() {
 
     // ---- track recording ---------------------------------------------------
 
-    /** Null unless a track is being recorded. */
-    private var trackRecorder: org.forestnav.app.map.TrackRecorder? = null
+    /** Belongs to [TrackSession], not this screen: the screen can be destroyed while the recording carries on. */
+    private val trackRecorder: org.forestnav.app.map.TrackRecorder? get() = TrackSession.recorder
 
-    /** Layer the finished track is written to, so a settings change mid-track is ignored. */
-    private var trackTargetLayer: String = "tracks"
+    /** So "recording continues" is said once, not at every resume. */
+    private var announcedRecording = false
 
-    /** C1: begin a track from the present position and keep feeding it. */
+    /** C1 */
     private fun startRecording() {
         if (mapDir == null) { toast("Load the project folder first."); return }
+        if (TrackSession.state != TrackSession.State.IDLE) { toast("Already recording"); return }
         val loc = latestLoc ?: run { toast("No GPS fix"); return }
         val cfg = settings()
-        val r = org.forestnav.app.map.TrackRecorder(
-            cfg.trackIntervalSec, cfg.trackMinDistanceM, cfg.trackMaxDistanceM, workingZone())
-        r.start()
-        // Seed with the present position so a short track is still recordable.
         // The stamp must come from the same clock the location listener uses -
         // elapsedRealtime, not currentTimeMillis - or every later fix looks like it
         // arrived before this one and is thrown away as out of order.
-        val (e0, n0) = Utm.wgs84ToUtmZone(loc.latitude, loc.longitude, workingZone())
-        r.addFix(e0, n0, android.os.SystemClock.elapsedRealtime())
-        trackRecorder = r
-        trackTargetLayer = cfg.trackLayer
-        toast("Recording into ${cfg.trackLayer}.shp every ${cfg.trackIntervalSec}s")
+        val zone = workingZone()
+        val (e0, n0) = Utm.wgs84ToUtmZone(loc.latitude, loc.longitude, zone)
+        TrackSession.start(
+            journal = org.gcap.core.nav.TrackJournal(TrackRecordingService.journalFile(this)),
+            layer = cfg.trackLayer,
+            zone = zone,
+            southern = false,
+            intervalSec = cfg.trackIntervalSec,
+            minDistanceM = cfg.trackMinDistanceM,
+            maxJumpM = cfg.trackMaxDistanceM,
+            seedE = e0,
+            seedN = n0,
+            nowElapsedMs = android.os.SystemClock.elapsedRealtime(),
+        )
+        announcedRecording = true
+        refreshCommands()
+
+        // Android 13+ hides a foreground service's notification until this is allowed
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFICATIONS)
+        }
+        // if the system refuses the service, this screen's own listener still feeds the session
+        val started = runCatching {
+            startForegroundService(Intent(this, TrackRecordingService::class.java))
+        }.isSuccess
+        toast(
+            "Recording into ${cfg.trackLayer}.shp every ${cfg.trackIntervalSec}s" +
+                (if (started) "" else " - background recording is unavailable, keep the screen on") +
+                (if (TrackSession.journalWorking) "" else " - WARNING: cannot keep a recovery copy (storage full?)"),
+        )
     }
 
-    /** C2: stop, name, and write the line plus its GPX. */
-    private fun stopRecording() {
-        val r = trackRecorder ?: run { toast("Not recording"); return }
-        r.stop()
-        trackRecorder = null
+    /** C2, and Exit's "Save and exit" when [thenExit] is set. */
+    private fun stopRecording(thenExit: Boolean = false) {
+        val r = TrackSession.stopForDecision() ?: run { toast("Not recording"); return }
+        announcedRecording = false
+        refreshCommands()
+        runCatching { stopService(Intent(this, TrackRecordingService::class.java)) }
+
         if (r.count < 2) {
             toast("Track stopped with ${r.count} point - nothing to save")
+            TrackSession.finish(deleteJournal = true)
+            if (thenExit) exitApp()
             return
         }
-        val dir = mapDir ?: return
-        val layer = trackTargetLayer
+        val dir = mapDir
+        if (dir == null) {
+            TrackSession.endKeepingJournal()
+            toast("Load the project folder first. The track is kept and will be offered for saving.")
+            return
+        }
         val c = java.util.Calendar.getInstance()
-        val suggested = org.gcap.core.LineStore.defaultName(c)
-        promptTrackName(dir, layer, r, suggested, org.gcap.core.LineStore.defaultDate(c))
+        promptTrackName(
+            dir, TrackSession.layer, r,
+            org.gcap.core.LineStore.defaultName(c), org.gcap.core.LineStore.defaultDate(c),
+        ) { if (thenExit) exitApp() }
     }
 
+    private fun askSaveTrackThenExit() {
+        val r = TrackSession.recorder ?: run { exitApp(); return }
+        StyledBuilder(this)
+            .setTitle("Save track?")
+            .setMessage(
+                "A track is being recorded: ${r.count} point(s), ${"%.0f".format(r.lengthM())} m.\n\n" +
+                    "Save it before closing?",
+            )
+            .setPositiveButton("Save and exit") { _, _ -> stopRecording(thenExit = true) }
+            .setNegativeButton("Discard") { _, _ ->
+                confirmDiscardTrack(r.count) {
+                    TrackSession.finish(deleteJournal = true)
+                    toast("Track discarded")
+                    exitApp()
+                }
+            }
+            .setNeutralButton("Cancel", null)
+            .show()
+    }
+
+    private fun confirmDiscardTrack(points: Int, onKept: (() -> Unit)? = null, onConfirmed: () -> Unit) {
+        StyledBuilder(this)
+            .setTitle("Discard this track?")
+            .setMessage("$points recorded point(s) will be deleted. This cannot be undone.")
+            .setPositiveButton("Discard") { _, _ -> onConfirmed() }
+            .setNegativeButton("Keep it") { _, _ -> onKept?.invoke() }
+            .setCancelable(false)
+            .show()
+    }
+
+    /** Only Save or Discard end this: tapping outside or pressing Back used to dismiss it and the recording was gone. */
     private fun promptTrackName(
         dir: SafMapDir, layer: String, r: org.forestnav.app.map.TrackRecorder,
-        suggested: String, date: String,
+        suggested: String, date: String, onDone: (() -> Unit)? = null,
     ) {
         val input = android.widget.EditText(this).apply {
             setText(suggested)
             setSelection(suggested.length)
         }
-        android.app.AlertDialog.Builder(this)
+        StyledBuilder(this)
             .setTitle("Save track to $layer.shp")
             .setMessage("${r.count} points, ${"%.0f".format(r.lengthM())} m\n${r.skipped} readings skipped\nName")
             .setView(input)
+            .setCancelable(false)
             .setPositiveButton("Save") { _, _ ->
-                writeTrack(dir, layer, input.text.toString().trim(), date, r)
+                writeTrack(dir, layer, input.text.toString().trim(), date, r, onDone)
             }
-            .setNegativeButton("Discard", null)
+            .setNegativeButton("Discard") { _, _ ->
+                confirmDiscardTrack(
+                    r.count,
+                    onConfirmed = {
+                        TrackSession.finish(deleteJournal = true)
+                        toast("Track discarded")
+                        onDone?.invoke()
+                    },
+                    onKept = { promptTrackName(dir, layer, r, input.text.toString().trim(), date, onDone) },
+                )
+            }
             .show()
     }
 
+    /** For a recording cut off before it was saved; quiet while one is live or a decision is already open. */
+    private fun offerRecoveryIfAny() {
+        if (TrackSession.state != TrackSession.State.IDLE) return
+        if (recoveryDialog?.isShowing == true) return
+        val journal = org.gcap.core.nav.TrackJournal(TrackRecordingService.journalFile(this))
+        if (!journal.exists) return
+        val rec = journal.read()
+        if (rec == null || rec.points.size < 2) {
+            journal.clear()
+            return
+        }
+        val preview = TrackSession.recoveredRecorder(rec)
+        val started = java.text.SimpleDateFormat("EEE d MMM HH:mm", java.util.Locale.getDefault())
+            .format(java.util.Date(rec.header.startedMs))
+        recoveryDialog = StyledBuilder(this)
+            .setTitle("Recover a track?")
+            .setMessage(
+                "A track recording was cut off before it was saved - the app was closed, " +
+                    "stopped, or ended by the system.\n\n" +
+                    "${preview.count} points, ${"%.0f".format(preview.lengthM())} m, started $started.\n\n" +
+                    "Save it now?",
+            )
+            .setCancelable(false)
+            .setPositiveButton("Save it") { _, _ ->
+                val dir = mapDir
+                if (dir == null) {
+                    toast("Pick the project folder first, then open the app again to save the track.")
+                } else {
+                    val r = TrackSession.adoptRecovered(journal, rec)
+                    val c = java.util.Calendar.getInstance()
+                    promptTrackName(
+                        dir, rec.header.layer, r,
+                        org.gcap.core.LineStore.defaultName(c), org.gcap.core.LineStore.defaultDate(c),
+                    )
+                }
+            }
+            .setNegativeButton("Discard") { _, _ ->
+                confirmDiscardTrack(
+                    preview.count,
+                    onConfirmed = { journal.clear(); toast("Track discarded") },
+                    onKept = { offerRecoveryIfAny() },
+                )
+            }
+            .setNeutralButton("Later", null)
+            .show()
+    }
+
+    private var recoveryDialog: AlertDialog? = null
+
     private fun writeTrack(
         dir: SafMapDir, layer: String, name: String, date: String,
-        r: org.forestnav.app.map.TrackRecorder,
+        r: org.forestnav.app.map.TrackRecorder, onDone: (() -> Unit)? = null,
     ) {
-        if (name.isEmpty()) { toast("Track needs a name"); return }
-        runWrite("Saving track") {
+        if (name.isEmpty()) {
+            toast("Track needs a name")
+            promptTrackName(dir, layer, r, name, date, onDone)
+            return
+        }
+        var saved = false
+        val accepted = runWrite("Saving track", afterWrite = {
+            if (saved) {
+                TrackSession.finish(deleteJournal = true)
+                onDone?.invoke()
+            } else {
+                promptTrackName(dir, layer, r, name, date, onDone)
+            }
+        }) {
             // the project's own coordinate text, so a new tracks.shp is labelled correctly
             val crs = projectCrsText(dir)
             val existing = readSidecars(dir, layer)
             // the finished track is stored in the layer's own coordinate system, so a
-            // tracks.shp kept in degrees receives degrees
+            // tracks.shp kept in degrees receives degrees. The zone is the one it was recorded
+            // in, not whatever the map is showing now.
             val prj = org.forestnav.app.map.LayerCrs.prjOf(dir, layer)
             val pts = r.points.map {
-                org.forestnav.app.map.LayerCrs.toLayerCoords(it[0], it[1], workingZone(), prj)
+                org.forestnav.app.map.LayerCrs.toLayerCoords(it[0], it[1], r.zoneUsed, prj)
             }
             val out = org.gcap.core.LineStore.append(existing, pts, name, date, crs)
             // The chosen line layer gets the same track as a new feature of its own, so a
@@ -5193,10 +6707,12 @@ private fun verifyLayers() {
             if (!dir.createFile(gpxName, r.gpx(name)) && !dir.overwriteFile(gpxName, r.gpx(name))) {
                 ok = false
             }
+            saved = ok
             if (ok) "Track $name saved: ${r.count} points, ${"%.0f".format(r.lengthM())} m" +
                 " + $gpxName$intoMsg"
-            else "Track saved but not every file could be written$intoMsg"
+            else "Track not fully saved - not every file could be written$intoMsg"
         }
+        if (!accepted) promptTrackName(dir, layer, r, name, date, onDone)
     }
 
     /**
@@ -5349,7 +6865,7 @@ private fun verifyLayers() {
             setText(suggested)
             setSelection(suggested.length)
         }
-        android.app.AlertDialog.Builder(this)
+        StyledBuilder(this)
             .setTitle("MOB at present position")
             .setMessage("Layer $layer.shp\nName")
             .setView(input)
@@ -5404,10 +6920,10 @@ private fun verifyLayers() {
      * Shapefile writes run off the UI thread: a four-file rewrite through SAF took about
      * 20 s on a slow phone and froze the activity when done inline.
      */
-    private fun runWrite(label: String, work: () -> String) {
+    private fun runWrite(label: String, afterWrite: (() -> Unit)? = null, work: () -> String): Boolean {
         if (writeBusy) {
             toast("Still saving the previous change - nothing written, try again")
-            return
+            return false
         }
         writeBusy = true
         mapView.loadProgress = label
@@ -5426,8 +6942,10 @@ private fun verifyLayers() {
                 mapView.invalidate()
                 toast(msg)
                 loadViewport(true)
+                afterWrite?.invoke()
             }
         }.start()
+        return true
     }
 
 
@@ -5472,21 +6990,23 @@ private fun verifyLayers() {
                     return
                 }
                 latestLoc = loc
+                TrackSession.feed(loc.latitude, loc.longitude, elapsedMs)
                 if (!mapStarted) return
                 val (e, n) = Utm.wgs84ToUtmZone(loc.latitude, loc.longitude, workingZone())
                 mapView.setGpsMarker(e, n, if (loc.hasAccuracy()) loc.accuracy.toDouble() else 0.0, true)
+                refreshGround()
 
                 val now = System.currentTimeMillis()
-                // the map's own fixGuard has already vetted this fix, so the recorder
-                // only has to decide on interval, distance and jump size
-                trackRecorder?.addFix(e, n, elapsedMs)
+                compass?.setLocation(loc.latitude, loc.longitude, if (loc.hasAltitude()) loc.altitude else 0.0, workingZone(), now)
                 headingEst.add(e, n, now)
                 val hs = headingEst.estimate(now)
                 // The two arrows: where the phone is going, and where it is being sent.
                 // A coherent course is enough to point the travel arrow - a slow walk
                 // counts - while map rotation still waits for real movement ([hs.moving]),
                 // so a parked phone drifts without spinning the map.
-                mapView.gpsHeadingDeg = if (hs.hasCourse) hs.bearingDeg else Double.NaN
+                // Standing still: the compass reads a heading without movement, so it feeds the
+                // red arrow before the crew sets off; with no compass the arrow has nothing.
+                mapView.gpsHeadingDeg = if (hs.hasCourse) hs.bearingDeg else compass?.bearingDeg?.takeIf { !it.isNaN() }
                 mapView.targetBearingDeg = navigationTargetBearing(e, n)
                 // a flight plan in progress steps to its next point as calls are reached
                 advanceFlightPlan()
@@ -5499,7 +7019,7 @@ private fun verifyLayers() {
                 )
 
                 // speed-adaptive scale: walking pace shows detail, transit shows reach
-                if (autoZoom) {
+                if (autoZoom && screenActive) {
                     val want = speedZoom.update(hs.speedMps * 3.6, now)
                     if (want != mapView.scaleDenominator) {
                         mapView.scaleDenominator = want
@@ -5507,7 +7027,8 @@ private fun verifyLayers() {
                     }
                 }
 
-                if (navigating) {
+                // while a route is being worked out there is no line yet, and measuring along nothing reads as arrived
+                if (navigating && !(routeJobs.pending && navRoutePoints.isEmpty())) {
                     // A straight line is drawn from where the crew was when it was last
                     // plotted, so it has to be re-drawn as they move or it points at a
                     // place they have already left. A network route is left alone.
@@ -5521,13 +7042,25 @@ private fun verifyLayers() {
                     if (!navRemainingM.isNaN() && navRemainingM < 50.0 && routePlan.isNotEmpty()) {
                         advanceRoutePlan()
                     }
+                    // A vehicle that has left its route is given a new one, at most every few seconds: switchbacks and
+                    // a wrong turn being corrected must not set off a search at every fix.
+                    if (navMode == NavMode.ROAD && !navForceDirect && !routeJobs.pending &&
+                        navRoutePoints.size >= 4 && navRouter != null
+                    ) {
+                        // a line that fell back to straight is retried on the same cooldown: the road may be reached later
+                        val off = if (navStraightLine) 1e9 else rerouteGate.distanceFromLine(navRoutePoints, e, n)
+                        if (rerouteGate.shouldReroute(android.os.SystemClock.elapsedRealtime(), off)) {
+                            plotNavRoute(rerouting = true)
+                        }
+                    }
                 }
                 if (follow) {
                     mapView.centerE = e
                     mapView.centerN = n
                     loadViewport(false)
                 }
-                updateOverlays()
+                // with the screen off the position, heading and navigation above still advance; only drawing waits
+                if (screenActive) updateOverlays()
             }
 
             @Deprecated("Required on API < 29; the platform no longer calls it.")
@@ -5559,6 +7092,34 @@ private fun verifyLayers() {
      * boundary, and layers brought in from elsewhere still reproject into it.
      */
     private var workingZone: Int? = null
+    @Volatile private var ntv2Grid: org.gcap.core.nav.Ntv2.Grid? = null
+
+    /** Set when a .gsb file is present but could not be used, so the crew is told rather than left with shifted-by-nothing layers. */
+    @Volatile private var ntv2Problem: String? = null
+
+    /** Scan the data folder for a .gsb NTv2 grid and load it. Blocking: runs on the map-start worker. */
+    private fun loadNtv2Grid() {
+        ntv2Problem = null
+        var preferred: String? = null
+        try {
+            val gsbFiles = mapDir?.listFiles().orEmpty()
+            preferred = org.gcap.core.nav.Ntv2.discoverGsb(gsbFiles)
+            if (preferred == null) { ntv2Grid = null; return }
+            val bytes = mapDir?.readFile(preferred)
+            ntv2Grid = if (bytes != null) org.gcap.core.nav.Ntv2.load(bytes) else null
+            // the parsed grid is what is used; keeping the raw file as well would hold it twice
+            mapDir?.dropCached(preferred)
+            if (ntv2Grid == null) ntv2Problem = "$preferred could not be read"
+        } catch (e: Exception) {
+            ntv2Grid = null
+            ntv2Problem = "$preferred could not be read (${e.javaClass.simpleName})"
+        } catch (e: OutOfMemoryError) {
+            // a grid too big for this phone: layers still draw, only without the datum shift
+            ntv2Grid = null
+            ntv2Problem = "$preferred is too big for this phone's memory"
+            preferred?.let { mapDir?.dropCached(it) }
+        }
+    }
 
     private fun workingZone(): Int = workingZone ?: Utm.ASSUMED_ZONE
 
@@ -5631,7 +7192,11 @@ private fun forgetProject() {
         // would route on a graph belonging to files that are no longer there.
         networks = emptyMap()
         networkFilesByStem.clear()
+        // a load still running for the old folder must not be adopted by the new one
+        selectedNetworkStem = null
+        wantedNetworkStem = null
         navRouter = null
+        routeJobs.cancel()
         workingZone = null
         projectScan = null
         probeEntries = emptyList()
@@ -5657,10 +7222,16 @@ private fun forgetProject() {
         // project's zone and scan: replacing the folder on disk, or opening a different
         // project, silently carried the old CRS forward and every conversion was wrong.
         forgetProject()
+        // The datum-shift grid is read on the worker below, ahead of the first layer: reading and unpacking
+        // a .gsb of tens of MB held the screen before anything was drawn. Layers only load once the worker
+        // has handed over, so none can be placed with the grid missing.
+        ntv2Grid = null
         // The scan reads the folder's settings and every .prj through SAF, which takes
         // seconds on a phone. Doing it on the UI thread stalled input and the first draw,
         // so the whole load runs on a worker and only the results are applied here.
         Thread {
+            val pg = System.currentTimeMillis()
+            loadNtv2Grid()
             val p0 = System.currentTimeMillis()
             val scan = runCatching { scanProject(dir) }.getOrNull()
             val p1 = System.currentTimeMillis()
@@ -5678,7 +7249,7 @@ private fun forgetProject() {
             val p3 = System.currentTimeMillis()
             android.util.Log.i(
                 "NavDiag",
-                "startMap phases: scan=${p1 - p0}ms buildLayers=${p2 - p1}ms rasterProbe=${p3 - p2}ms",
+                "startMap phases: ntv2=${p0 - pg}ms grid=${if (ntv2Grid != null) "loaded" else "none"} scan=${p1 - p0}ms buildLayers=${p2 - p1}ms rasterProbe=${p3 - p2}ms",
             )
             runOnUiThread { finishStartMap(dir, scan, build, raster) }
         }.start()
@@ -5690,7 +7261,10 @@ private fun forgetProject() {
         build: LayerBuild,
         raster: RasterProbe?,
     ) {
-        if (!mapStarted || isDestroyed) return
+        if (!mapStarted || isDestroyed) {
+            raster?.bytes?.close()
+            return
+        }
         projectScan = scan
         mapLoading = false
         for (l in build.layers) mapView.addLayer(l)
@@ -5702,12 +7276,20 @@ private fun forgetProject() {
         // does not fit, before anyone relies on it.
         projectScan?.takeIf { !scanReported && it.warnings().isNotEmpty() }?.let { s ->
             scanReported = true
-            android.app.AlertDialog.Builder(this)
+            StyledBuilder(this)
                 .setTitle("Layers need attention")
                 .setMessage(s.warnings().joinToString("\n\n"))
                 .setPositiveButton("OK", null)
                 .setNeutralButton("Layer settings") { _, _ -> showLayerSettings() }
                 .show()
+        }
+
+        ntv2Problem?.let {
+            Toast.makeText(
+                this,
+                "Datum-shift grid not used: $it. Layers in NAD27 will be placed without the shift.",
+                Toast.LENGTH_LONG,
+            ).show()
         }
 
         if (build.skipped.isNotEmpty()) {
@@ -5736,6 +7318,7 @@ private fun forgetProject() {
             loadViewport(true)
         }
         raster?.let { applyRasterProbe(it) }
+        loadDem(dir)
         // Overlays depend on the view size, so paint them once the layout is in.
         mapView.post {
             fitPending?.let { fitToBbox(it) }
@@ -5746,10 +7329,142 @@ private fun forgetProject() {
 
     private var fitPending: DoubleArray? = null
 
+    // ---- DEM -------------------------------------------------------------------------
+
+    /**
+     * Ground heights from a DEM in the map folder (a GeoTIFF named like `dem.tif`, `cdem_25m.tif`, `trim_dtm.tif`).
+     * Every read of the file runs on this one worker, so the screen never waits on a tile and the file is never read
+     * by two threads at once.
+     */
+    private val demWorker: java.util.concurrent.ExecutorService =
+        java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "dem").apply { priority = Thread.NORM_PRIORITY - 1 } }
+
+    /** The DEM in use; read on the screen thread, used for lookups on [demWorker]. */
+    @Volatile private var dem: org.gcap.core.nav.DemElevation? = null
+
+    /** The open DEM file. Only [demWorker] touches it. */
+    private var demBytes: org.forestnav.app.map.PfdByteSource? = null
+    private var demTicket = 0
+    private var demNote = ""
+
+    /** Ground height under the last GPS fix, and where it was measured. */
+    private var groundZ: Double? = null
+    private var groundAtE = Double.NaN
+    private var groundAtN = Double.NaN
+    private var groundPending = false
+
+    private fun loadDem(dir: SafMapDir) {
+        val ticket = ++demTicket
+        demWorker.execute(SafeWork.guard("dem-load", { t ->
+            runOnUiThread { if (ticket == demTicket) demNote = "DEM not used: ${t.javaClass.simpleName}" }
+        }) {
+            demBytes?.close()
+            demBytes = null
+            val file = dir.listFiles().filter { org.gcap.core.nav.DemElevation.looksLikeDem(it) }.sorted().firstOrNull()
+            if (file == null) {
+                runOnUiThread { if (ticket == demTicket) { dem = null; demNote = "" } }
+                return@guard
+            }
+            val size = dir.sizeOf(file)
+            val pfd = dir.openRandomAccess(file)
+            if (size == null || pfd == null) {
+                runCatching { pfd?.close() }
+                runOnUiThread { if (ticket == demTicket) { demNote = "DEM $file could not be opened"; toast(demNote) } }
+                return@guard
+            }
+            val bytes = org.forestnav.app.map.PfdByteSource(pfd, size)
+            val res = try {
+                org.gcap.core.nav.DemElevation.load(file, bytes, prjSidecarFor(dir, file))
+            } catch (t: Throwable) {
+                bytes.close()
+                throw t
+            }
+            when (res) {
+                is org.gcap.core.nav.DemElevation.Loaded.Ok -> {
+                    demBytes = bytes
+                    runOnUiThread {
+                        if (ticket != demTicket || !mapStarted || isDestroyed) {
+                            demWorker.execute { if (demBytes === bytes) { bytes.close(); demBytes = null } }
+                            return@runOnUiThread
+                        }
+                        dem = res.elevation
+                        demNote = "DEM: ${res.elevation.describe()}"
+                        groundZ = null
+                        groundAtE = Double.NaN
+                        refreshGround()
+                        updateOverlays()
+                    }
+                }
+                is org.gcap.core.nav.DemElevation.Loaded.Refused -> {
+                    bytes.close()
+                    runOnUiThread {
+                        if (ticket != demTicket) return@runOnUiThread
+                        demNote = "DEM ${res.name} not used: ${res.reason}"
+                        toast(demNote)
+                    }
+                }
+            }
+        })
+    }
+
+    private fun closeDem() {
+        demTicket++
+        dem = null
+        demNote = ""
+        groundZ = null
+        groundAtE = Double.NaN
+        runCatching { demWorker.execute { demBytes?.close(); demBytes = null } }
+    }
+
+    /** Look up the ground under the GPS fix again once the crew has moved a few metres. */
+    private fun refreshGround() {
+        val el = dem ?: return
+        if (!mapView.haveGps || groundPending) return
+        val e = mapView.gpsE
+        val n = mapView.gpsN
+        if (kotlin.math.abs(e - groundAtE) < 3.0 && kotlin.math.abs(n - groundAtN) < 3.0) return
+        groundPending = true
+        val zone = workingZone()
+        demWorker.execute(SafeWork.guard("dem-ground", { runOnUiThread { groundPending = false } }) {
+            val z = el.at(e, n, zone)
+            runOnUiThread {
+                groundPending = false
+                if (dem !== el) return@runOnUiThread
+                groundZ = z
+                groundAtE = e
+                groundAtN = n
+                if (screenActive && mapStarted) updateOverlays()
+            }
+        })
+    }
+
+    /** A destination with no height of its own takes the ground height from the DEM. */
+    private fun fillTargetZFromDem(e: Double, n: Double) {
+        val el = dem ?: return
+        val zone = workingZone()
+        demWorker.execute(SafeWork.guard("dem-target") {
+            val z = el.at(e, n, zone) ?: return@guard
+            runOnUiThread {
+                if (dem !== el || !navigating || navTargetZ != null) return@runOnUiThread
+                navTargetZ = z
+                updateOverlays()
+            }
+        })
+    }
+
+    /** Height of the fix above sea level when the phone can say so (Android 14+), else the GPS ellipsoid height. */
+    private fun gpsHeightM(loc: Location): Pair<Double, Boolean>? {
+        if (Build.VERSION.SDK_INT >= 34 && loc.hasMslAltitude()) return loc.mslAltitudeMeters to true
+        return if (loc.hasAltitude()) loc.altitude to false else null
+    }
+
     private fun closeMap() {
         mapStarted = false
         mapLoading = false
         loadSeq++
+        loadCounter.abandon()
+        if (mapView.loadProgress.startsWith("Loading…")) clearBusy()
+        viewportPolicy.invalidate()
         mapView.started = false
         mapView.layers.clear()
         mapView.selected = null
@@ -5759,9 +7474,14 @@ private fun forgetProject() {
         latestLoc = null
         fixGuard.reset()
         mapView.setGpsMarker(0.0, 0.0, 0.0, false)
+        rasterTicket++
+        rasterBytes?.close()
+        rasterBytes = null
         rasterSource = null
+        rasterPyramid = null
         rasterStamp = ""
         mapView.setRaster(null, null, null)
+        closeDem()
         updateOverlays()
     }
 
@@ -5803,8 +7523,7 @@ private fun forgetProject() {
     private fun showMapReport() {
         val dir = mapDir
         if (dir == null) { toast("Pick a folder first"); return }
-        setBusy("Checking folder")
-        Thread {
+        ProgressRun.run(this, "Map report", "Listing the folder…", { reportStep ->
             val report = StringBuilder()
             val listing = runCatching { dir.listFiles() }
             val files: List<String> = listing.getOrElse { emptyList() }
@@ -5814,7 +7533,9 @@ private fun forgetProject() {
                 .append("\n")
             val shp = files.filter { it.endsWith(".shp", true) }
             report.append("Shapefiles: ").append(shp.size).append("\n\n")
-            val built = runCatching { buildLayers() }.getOrElse {
+            val built = runCatching {
+                buildLayers { done, total, name -> reportStep("Reading layer $done of $total\n$name") }
+            }.getOrElse {
                 report.append("Reading layers failed: ").append(it.javaClass.simpleName)
                     .append(": ").append(it.message).append("\n")
                 null
@@ -5841,25 +7562,25 @@ private fun forgetProject() {
                     }
                 }
             }
-            runOnUiThread {
-                clearBusy()
-                val body = report.toString()
-                val tv = android.widget.TextView(this@MapActivity).apply {
-                    text = body
-                    textSize = 12f
-                    typeface = android.graphics.Typeface.MONOSPACE
-                    setPadding(24, 24, 24, 24)
-                }
-                val sv = android.widget.ScrollView(this@MapActivity)
-                sv.addView(tv)
-                android.app.AlertDialog.Builder(this@MapActivity)
-                    .setTitle("Map report")
-                    // setView, not setMessage: this builder's setMessage takes text only.
-                    .setView(sv)
-                    .setPositiveButton("Close", null)
-                    .show()
+            report.toString()
+        }) { result ->
+            val body = result.getOrNull()
+                ?: "The report could not be made: ${result.exceptionOrNull()?.javaClass?.simpleName ?: "unknown problem"}"
+            val tv = android.widget.TextView(this@MapActivity).apply {
+                text = body
+                textSize = 12f
+                typeface = android.graphics.Typeface.MONOSPACE
+                setPadding(24, 24, 24, 24)
             }
-        }.start()
+            val sv = android.widget.ScrollView(this@MapActivity)
+            sv.addView(tv)
+            StyledBuilder(this@MapActivity)
+                .setTitle("Map report")
+                // setView, not setMessage: this builder's setMessage takes text only.
+                .setView(sv)
+                .setPositiveButton("Close", null)
+                .show()
+        }
     }
 
     /** Report a map that loaded but drew nothing, rather than leaving a blank screen. */
@@ -5870,7 +7591,7 @@ private fun forgetProject() {
                 "zone=${workingZone()} scan=${projectScan?.workingZone}",
         )
         if (built.layers.isEmpty()) {
-            android.app.AlertDialog.Builder(this)
+            StyledBuilder(this)
                 .setTitle("No layers could be drawn")
                 .setMessage(
                     "The folder opened, but none of its shapefiles could be read.\n\n" +
@@ -5882,7 +7603,7 @@ private fun forgetProject() {
         }
     }
 
-    private fun buildLayers(): LayerBuild {
+    private fun buildLayers(progress: ((done: Int, total: Int, name: String) -> Unit)? = null): LayerBuild {
         val dir = mapDir ?: return LayerBuild(emptyList(), emptyList(), null)
         val files = dir.listFiles().filter { it.endsWith(".shp", true) }
         val specs = loadSpecs()
@@ -5894,9 +7615,12 @@ private fun forgetProject() {
         var have = false
 
         // Later entries draw on top, so reverse the sheet order.
-        for (entry in match.ordered.reversed()) {
+        val ordered = match.ordered.reversed()
+        for ((position, entry) in ordered.withIndex()) {
             val f = entry.file
             val spec = entry.spec
+            // reported before any `continue` below, so a skipped layer still moves the count
+            progress?.invoke(position + 1, ordered.size, f.substringBeforeLast('.'))
             val bytes = runCatching { dir.readHeader(f, 100) }.getOrNull() ?: continue
             val info = runCatching { ShpFormat.shpHeader(bytes) }.getOrNull() ?: continue
             val layerCrs = Utm.classify(prjFor(dir, f))
@@ -5919,6 +7643,7 @@ private fun forgetProject() {
             layer.file = f
             layer.crs = layerCrs.kind
             layer.crsZone = layerCrs.utmZone
+            layer.southern = layerCrs.southern
             // emergency layers draw over the block polygons, whatever the sheet says
             layer.alwaysOnTop = org.forestnav.app.map.ScaleLayerPolicy.isEmergency(f)
             applySpec(layer, spec, kind)
@@ -5962,6 +7687,16 @@ private fun forgetProject() {
             .getOrNull()
     }
 
+    private fun prjSidecarFor(dir: SafMapDir, rasterName: String): String? {
+        val stem = rasterName.substringBeforeLast('.')
+        val prj = dir.listFiles().firstOrNull {
+            it.substringBeforeLast('.').equals(stem, true) &&
+                (it.endsWith(".prj", true) || it.endsWith(".PRJ", true))
+        } ?: return null
+        return runCatching { dir.readFile(prj)?.toString(Charsets.UTF_8)?.trim()?.takeIf { it.isNotEmpty() } }
+            .getOrNull()
+    }
+
     private fun applySpec(
         layer: MapCanvasView.MapLayer,
         spec: LayerStyle.LayerSpec?,
@@ -5969,7 +7704,7 @@ private fun forgetProject() {
     ) {
         // Visibility comes from the folder's mirshp.json, edited in Layer settings.
         layer.baseVisible = spec?.visible ?: org.forestnav.app.map.LayerStyle.defaultVisible(layer.name)
-        layer.visible = layer.baseVisible || (navMode == NavMode.AIR &&
+        layer.visible = layer.baseVisible || (navMode.isHelicopter &&
             org.forestnav.app.map.LayerStyle.airModeAdds(layer.name))
         when (kind) {
             MapCanvasView.MapLayer.Kind.POINT ->
@@ -5994,33 +7729,38 @@ private fun forgetProject() {
      * stale results after a zoom or Close_MAP, and the working set is loaded
      * smallest-first so navigation detail appears before bulk layers.
      */
-    private fun loadViewport(initial: Boolean) {
+    private fun loadViewport(initial: Boolean, force: Boolean = false) {
+        // nothing is drawn while the screen is off, so nothing is worth reading; resuming loads what is then needed
+        if (!initial && !screenActive) return
         // a panned view needs fresh imagery; the first one is covered by startMap
         if (!initial) refreshRaster()
         val dir = mapDir ?: return
         if (!mapStarted) return
         val snapshot = mapView.layers.filter { it.visible }
         if (snapshot.isEmpty()) return
+        // decided before loadSeq moves: bumping it cancels loads still in flight, so skipping afterwards would lose them
+        val area = viewportPolicy.nextLoad(
+            mapView.viewportBounds(), mapView.scaleDenominator, force = initial || force,
+        ) ?: return
         val seq = ++loadSeq
         if (initial) {
-            val tn = System.currentTimeMillis()
             loadSavedNetworks(dir)
-            android.util.Log.i("NavDiag", "loadSavedNetworks took ${System.currentTimeMillis() - tn}ms")
-            initialLoadSeq = seq
-            initialLoadTotal = snapshot.size
-            initialLoadDone = 0
         }
-        val (we, hn) = mapView.windowMeters()
-        val x0 = mapView.centerE - we / 2 - 10.0
-        val x1 = mapView.centerE + we / 2 + 10.0
-        val y0 = mapView.centerN - hn / 2 - 10.0
-        val y1 = mapView.centerN + hn / 2 + 10.0
+        // a first load that was replaced before it finished can never reach its total; take its label down
+        if (loadCounter.supersededBy(seq)) {
+            loadCounter.abandon()
+            if (mapView.loadProgress.startsWith("Loading…")) clearBusy()
+        }
+        val x0 = area.minE
+        val x1 = area.maxE
+        val y0 = area.minN
+        val y1 = area.maxN
 
         // Only load what is worth seeing at this scale: at 1:400,000 a few hundred
         // metres of track is a fraction of a pixel, and drawing all nineteen layers
         // just makes a smear while costing the time to read them.
         val scale = mapView.scaleDenominator
-        val onAir = navMode == NavMode.AIR
+        val onAir = navMode.isHelicopter
         val ordered = snapshot
             .filter { org.forestnav.app.map.ScaleLayerPolicy.loadsOrEmergency(it.file, scale, onAir) }
             // emergency layers first, and among the rest the cheapest to draw first
@@ -6033,20 +7773,22 @@ private fun forgetProject() {
             }
         }
         if (ordered.isEmpty()) return
-        if (initial) {
-            initialLoadTotal = ordered.size
-            initialLoadDone = 0
-        }
+        if (initial) loadCounter.begin(seq, ordered.size)
         android.util.Log.i(
             "NavDiag",
             "loadViewport initial=$initial layers=${snapshot.size} win=($x0,$y0,$x1,$y1) centre=(${mapView.centerE},${mapView.centerN}) scale=${mapView.scaleDenominator}"
         )
         for (layer in ordered) {
-            shapeLoader.execute {
-                if (!mapStarted || seq != loadSeq) return@execute
-                val t0 = System.currentTimeMillis()
+            shapeLoader.execute(SafeWork.guard("load-${layer.name}", { t ->
+                android.util.Log.e("Nav", "failed ${layer.file}", t)
+            }) {
+                // every way out of this task reports once, so a layer that is skipped or fails still counts
+                var drawn = false
                 try {
-                    val bytes = dir.readFile(layer.file) ?: return@execute
+                    if (!mapStarted || seq != loadSeq) return@guard
+                    val t0 = System.currentTimeMillis()
+                    val bytes = dir.readFile(layer.file) ?: return@guard
+                    if (seq != loadSeq) return@guard
                     val tRead = System.currentTimeMillis()
                     val foreignZone = layer.crs == Utm.Crs.UTM_METERS && layer.crsZone != workingZone()
                     val geo = layer.crs == Utm.Crs.WGS84_DEGREES ||
@@ -6055,8 +7797,9 @@ private fun forgetProject() {
                         if (geo) ShpFormat.readShp(bytes, -1e18, -1e18, 1e18, 1e18)
                         else ShpFormat.readShp(bytes, x0, y0, x1, y1)
                     } catch (e: Exception) { emptyList() }
+                    if (seq != loadSeq) return@guard
                     val shapes = if (geo) {
-                        val conv = projectShapes(raw, layer.crs, layer.file, layer.crsZone)
+                        val conv = projectShapes(raw, layer.crs, layer.file, layer.crsZone, layer.southern)
                         conv.filterNot { it.xmax < x0 || it.xmin > x1 || it.ymax < y0 || it.ymin > y1 }
                     } else raw
                     val labelled = if (layer.labelField != null) {
@@ -6070,26 +7813,28 @@ private fun forgetProject() {
                             "readMs=${tRead - t0} totalMs=${System.currentTimeMillis() - t0} " +
                             "bytes=${bytes.size}",
                     )
+                    drawn = true
                     runOnUiThread {
                         if (!mapStarted || seq != loadSeq) return@runOnUiThread
                         mapView.layers.firstOrNull { it.name == layer.name }?.shapes = labelled
                         mapView.invalidate()
-                        if (seq == initialLoadSeq) {
-                            initialLoadDone++
-                            mapView.loadProgress =
-                                "Loading… $initialLoadDone/$initialLoadTotal"
-                            if (initialLoadDone >= initialLoadTotal) {
-                                initialLoadSeq = -1L
-                                mapView.loadProgress = ""
-                            }
-                        }
+                        layerLoadFinished(seq)
                     }
-                } catch (e: OutOfMemoryError) {
-                    android.util.Log.e("Nav", "OOM loading ${layer.file}", e)
-                } catch (e: Exception) {
-                    android.util.Log.e("Nav", "failed ${layer.file}", e)
+                } finally {
+                    if (!drawn) runOnUiThread { layerLoadFinished(seq) }
                 }
-            }
+            })
+        }
+    }
+
+    private val loadCounter = org.gcap.core.nav.LoadProgress()
+
+    /** On the main thread: one layer of the first load is over, drawn or not. */
+    private fun layerLoadFinished(seq: Long) {
+        when (val u = loadCounter.layerFinished(seq)) {
+            is org.gcap.core.nav.LoadProgress.Update.Show -> mapView.loadProgress = u.text
+            org.gcap.core.nav.LoadProgress.Update.Finished -> clearBusy()
+            org.gcap.core.nav.LoadProgress.Update.Ignore -> Unit
         }
     }
 
@@ -6170,18 +7915,24 @@ private fun forgetProject() {
         crs: Utm.Crs,
         file: String,
         layerZone: Int = Utm.ASSUMED_ZONE,
+        southern: Boolean = false,
     ): List<ShpFormat.Shape> {
         val zone = workingZone()
+        val prjText = mapDir?.let { prjFor(it, file) }
+        val datum = org.gcap.core.nav.Ntv2.detectDatum(prjText)
+        val scale = Utm.detectLinearScale(mapDir?.let { prjFor(it, file) })
         // Already in the working zone: nothing to do. A layer from another zone has to
         // be moved, or its eastings are interpreted as if they were local and it lands
         // hundreds of kilometres out.
         if (crs == Utm.Crs.UTM_METERS && layerZone == zone) return shapes
         if (crs == Utm.Crs.UTM_METERS) {
+            val scale = Utm.detectLinearScale(mapDir?.let { prjFor(it, file) })
             return shapes.mapNotNull { s ->
                 val parts = s.parts.map { part ->
                     part.mapNotNull { c ->
-                        val (lat, lon) = Utm.utmToLatLon(c[0], c[1], layerZone)
-                        val (e, n) = Utm.wgs84ToUtmZone(lat, lon, zone)
+                        val (lat, lon) = Utm.utmToLatLon(c[0] * scale, c[1] * scale, layerZone, southern)
+                        val (sLon, sLat) = org.gcap.core.nav.Ntv2.transform(lon, lat, datum, org.gcap.core.nav.Ntv2.Datum.WGS84, ntv2Grid)
+                        val (e, n) = Utm.wgs84ToUtmZone(sLat, sLon, zone)
                         doubleArrayOf(e, n)
                     }
                 }.filter { it.isNotEmpty() }
@@ -6192,15 +7943,33 @@ private fun forgetProject() {
             val parts = s.parts.map { part ->
                 part.mapNotNull { c ->
                     if (crs == Utm.Crs.WGS84_DEGREES) {
-                        val (e, n) = Utm.wgs84ToUtmZone(c[1], c[0], zone)
+                        val (sLon, sLat) = org.gcap.core.nav.Ntv2.transform(c[0], c[1], datum, org.gcap.core.nav.Ntv2.Datum.WGS84, ntv2Grid)
+                        val (e, n) = Utm.wgs84ToUtmZone(sLat, sLon, zone)
                         doubleArrayOf(e, n)
                     } else {
                         val prj = mapDir?.let { prjFor(it, file) }
                         val params = prj?.let { Albers.params(it) }
-                        if (params == null) null
-                        else {
-                            val (ae, an) = Albers.toWgs84(c[0], c[1], params)
-                            val (e2, n2) = Utm.wgs84ToUtmZone(ae, an, zone)
+                        if (params == null) {
+                            // Try Lambert
+                            val lambertParams = prj?.let { Lambert.params(it) }
+                            if (lambertParams == null) {
+                                // Try Mercator
+                                if (prj != null && prj.uppercase().contains("MERCATOR") && !prj.uppercase().contains("TRANSVERSE")) {
+                                    val (la, lo) = Mercator.toWgs84(c[0] * scale, c[1] * scale)
+                                    val (sLon, sLat) = org.gcap.core.nav.Ntv2.transform(lo, la, datum, org.gcap.core.nav.Ntv2.Datum.WGS84, ntv2Grid)
+                                    val (e2, n2) = Utm.wgs84ToUtmZone(sLat, sLon, zone)
+                                    doubleArrayOf(e2, n2)
+                                } else null
+                            } else {
+                                val (la, lo) = Lambert.toWgs84(c[0] * scale, c[1] * scale, lambertParams)
+                                val (sLon, sLat) = org.gcap.core.nav.Ntv2.transform(lo, la, datum, org.gcap.core.nav.Ntv2.Datum.WGS84, ntv2Grid)
+                                val (e2, n2) = Utm.wgs84ToUtmZone(sLat, sLon, zone)
+                                doubleArrayOf(e2, n2)
+                            }
+                        } else {
+                            val (ae, an) = Albers.toWgs84(c[0] * scale, c[1] * scale, params)
+                            val (sLon, sLat) = org.gcap.core.nav.Ntv2.transform(an, ae, datum, org.gcap.core.nav.Ntv2.Datum.WGS84, ntv2Grid)
+                            val (e2, n2) = Utm.wgs84ToUtmZone(sLat, sLon, zone)
                             doubleArrayOf(e2, n2)
                         }
                     }
@@ -6284,7 +8053,7 @@ private fun forgetProject() {
         lastWaypointDest = navPlan.destination
         mapView.setP1P2P3(listOf(Triple("Here", e, n)))
         updateOverlays()
-        android.app.AlertDialog.Builder(this)
+        StyledBuilder(this)
             .setTitle("Navigate here?")
             .setMessage("Hold was on a spot ${wpE.toInt()} E, ${wpN.toInt()} N. Start navigating to it?")
             .setPositiveButton("Navigate") { _, _ -> startNavigation() }
@@ -6323,6 +8092,11 @@ private fun forgetProject() {
         if (loc != null) rows += "Speed" to "%.0f km/h".format(headingEst.lastSpeedMps * 3.6)
         if (loc != null && loc.hasAccuracy()) rows += "Precision" to "${loc.accuracy.toInt()} m"
         rows += "Heading" to if (loc != null && loc.hasBearing()) "${loc.bearing.toInt()}°" else "-"
+        // Always shown: after the screen has been locked the map still holds the last position it had, and a position
+        // that is no longer being updated otherwise looks exactly like one that is.
+        rows += "GPS fix" to org.gcap.core.nav.FixAge.describe(
+            loc?.let { (android.os.SystemClock.elapsedRealtimeNanos() - it.elapsedRealtimeNanos) / 1_000_000L },
+        ).label
         mapView.overlayLeft = rows
 
         val right = mutableListOf<Pair<String, String>>()
@@ -6337,7 +8111,9 @@ private fun forgetProject() {
             right += "Distance" to if (d < 1000) "%.0f m".format(d) else "%.2f km".format(d / 1000)
             right += "Bearing" to "${bearing.toInt()}°"
         }
-        if (navigating && navRoutePoints.size >= 4) {
+        if (navigating && routeJobs.pending && navRoutePoints.isEmpty()) {
+            right += "On route" to "finding route…"
+        } else if (navigating && navRoutePoints.size >= 4) {
             right += "On route" to if (!navRemainingM.isNaN()) {
                 if (navRemainingM < 1000) {
                     "%.0f m left".format(navRemainingM)
@@ -6350,8 +8126,52 @@ private fun forgetProject() {
                 "route and position disagree"
             }
         }
+        // Navigation readouts: the next turn or fork, the turn to take next, and the height
+        // change — in trail and road, never in the helicopter, which has its own buttons.
+        // Measured from the crew, not the middle of the screen: after a pan the centre is wherever the map was dragged.
+        val hereE = if (mapView.haveGps) mapView.gpsE else mapView.centerE
+        val hereN = if (mapView.haveGps) mapView.gpsN else mapView.centerN
+        val showDial = navigating && navMode.isHelicopter.not()
+        val maneuver = if (showDial && navMode == NavMode.ROAD) navGuidance?.next(hereE, hereN) else null
+        val dialTarget = if (showDial) navigationTargetBearing(hereE, hereN) else null
+        if (showDial) {
+            maneuver?.let { right += "Maneuver" to it.label() }
+            if (navMode == NavMode.TRAIL) {
+                val target = dialTarget
+                val hs = headingEst.estimate(System.currentTimeMillis())
+                val movement = if (hs.hasCourse) hs.bearingDeg else compass?.bearingDeg?.takeIf { !it.isNaN() }
+                val adjust = if (target != null && movement != null) BearingAdjust.describe(movement, target, fromCompass = !hs.hasCourse) else null
+                // "Bearing" is already the waypoint's row above
+                adjust?.let { right += "Adjust bearing" to it.removePrefix("Adjust bearing: ") }
+                // the DEM under the crew is a steadier height than the GPS's own, which wanders by tens of metres
+                val hereZ = groundZ ?: latestLoc?.let { gpsHeightM(it)?.first }
+                ElevationChange.describe(hereZ, navTargetZ)?.let { right += "Height" to it }
+            }
+        }
+        groundZ?.let { g ->
+            right += "Ground" to "%.0f m".format(g)
+            // terrain awareness in the air: how far the ground is below
+            if (navMode.isHelicopter) {
+                latestLoc?.let { gpsHeightM(it) }?.let { (h, msl) ->
+                    // without a sea-level height the GPS gives an ellipsoid height, about 15-20 m low in BC
+                    right += "Above ground" to "${(h - g).roundToInt()} m${if (msl) "" else " \u2248"}"
+                }
+            }
+        }
         if (networkReport.isNotEmpty()) right += networkReport
         mapView.overlayRight = right
+        // The navigation dial: trail and road only, sized by mode, with the red travel arrow
+        // and the green destination arrow. Gone in the helicopter and whenever nothing is navigated.
+        mapView.navDial = if (showDial) {
+            org.forestnav.app.map.MapCanvasView.NavDial(
+                mode = navMode,
+                travelDeg = mapView.gpsHeadingDeg,
+                targetDeg = dialTarget,
+                maneuver = maneuver,
+            )
+        } else {
+            null
+        }
         mapView.requestDraw()
         // Writing the view on every GPS fix cost memory and blocked on a busy screen.
         // It only matters when the user next opens the map, so save it occasionally.
@@ -6397,15 +8217,58 @@ private fun waypointBearingFrom(e: Double, n: Double): Double? {
         return Geodesy.bearingDeg(lat, lon, wlat, wlon)
     }
 
+    /** Once a second while the screen is on, so "GPS fix: 12 s ago" keeps counting without a new fix to prompt it. */
+    private val fixAgeTick = object : Runnable {
+        override fun run() {
+            // a recording that has ended (saved or discarded) takes its drawn line with it
+            if (!TrackSession.isRecording && mapView.liveTrackCount > 0) mapView.clearLiveTrack()
+            if (mapStarted && screenActive) updateOverlays()
+            uiHandler.postDelayed(this, 1000)
+        }
+    }
+
+    /** Draw the recording under way, or nothing when there is none. */
+    private fun syncLiveTrack() {
+        val r = TrackSession.recorder
+        if (TrackSession.isRecording && r != null) mapView.setLiveTrack(r.points) else mapView.clearLiveTrack()
+    }
+
     override fun onResume() {
         super.onResume()
+        screenActive = true
+        TrackSession.onPoint = { e, n -> mapView.appendLiveTrack(e, n) }
+        refreshCommands()
+        uiHandler.removeCallbacks(fixAgeTick)
+        uiHandler.postDelayed(fixAgeTick, 1000)
+        applyKeepAwake()
+        // positions kept while the screen was off were not drawn; draw the whole recording now
+        syncLiveTrack()
+        if (mapStarted) {
+            // the view may have moved while it was hidden
+            loadViewport(false)
+            updateOverlays()
+        }
         // The compass only runs while the map is on screen: it is a sensor, and a
         // background one drains the battery for nothing.
-        if (compass == null) compass = org.forestnav.app.map.CompassHeading(this)
+        if (compass == null) compass = org.forestnav.app.map.CompassHeading(this) { currentDisplayRotation() }
         compass?.start()
+        if (TrackSession.isRecording) {
+            if (!announcedRecording) {
+                announcedRecording = true
+                toast("Recording continues: ${TrackSession.recorder?.count ?: 0} point(s) so far")
+            }
+        } else {
+            announcedRecording = false
+            offerRecoveryIfAny()
+        }
     }
 
     override fun onPause() {
+        screenActive = false
+        // TrackSession outlives the screen; holding this listener kept the activity and its map alive behind it.
+        // onResume puts it back and redraws the whole recording.
+        TrackSession.onPoint = null
+        uiHandler.removeCallbacks(fixAgeTick)
         compass?.stop()
         super.onPause()
     }
@@ -6417,5 +8280,11 @@ private fun waypointBearingFrom(e: Double, n: Double): Double? {
         locListener?.let { runCatching { lm.removeUpdates(it) } }
         locListener = null
         shapeLoader.shutdownNow()
+        rasterWorker.shutdownNow()
+        rasterBytes?.close()
+        rasterBytes = null
+        dem = null
+        demWorker.execute { demBytes?.close(); demBytes = null }
+        demWorker.shutdown()
     }
 }
