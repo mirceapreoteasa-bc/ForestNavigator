@@ -1,5 +1,7 @@
 package org.gcap.core.prep
 
+import org.gcap.core.RealData
+
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Assertions.assertTrue as check
 import org.junit.jupiter.api.Test
@@ -26,7 +28,7 @@ class TrailsSimplifyProbeTest {
 
     @Test
     fun `simplification tolerances compared on trails`() {
-        val dir = File(System.getProperty("user.home"), "ForestNavigator/FOR_NAV")
+        val dir = RealData.dir
         assumeTrue(File(dir, "trails.shp").isFile, "survey trails layer not present")
         val original = load(dir)
         println("SIMPLIFY original features=${original.size} vertices=${vertices(original)}")

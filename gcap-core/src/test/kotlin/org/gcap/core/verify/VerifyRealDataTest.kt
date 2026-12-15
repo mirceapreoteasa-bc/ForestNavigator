@@ -1,5 +1,7 @@
 package org.gcap.core.verify
 
+import org.gcap.core.RealData
+
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
@@ -11,7 +13,7 @@ import java.io.File
  */
 class VerifyRealDataTest {
 
-    private val dir = File(System.getenv("FORNAV_DATA") ?: File(System.getProperty("user.home"), "ForestNavigator/FOR_NAV").path)
+    private val dir = RealData.dir
 
     @Test
     fun `verifies the real project folder`() {

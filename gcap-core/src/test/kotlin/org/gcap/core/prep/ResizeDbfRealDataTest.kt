@@ -1,5 +1,7 @@
 package org.gcap.core.prep
 
+import org.gcap.core.RealData
+
 import org.gcap.core.ShpFormat
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
@@ -15,7 +17,7 @@ import java.io.File
 class ResizeDbfRealDataTest {
 
     private fun realDbf(): ByteArray {
-        val f = File(System.getProperty("user.home"), "ForestNavigator/FOR_NAV/access.dbf")
+        val f = RealData.file("access.dbf")
         assumeTrue(f.exists(), "real project not present")
         return f.readBytes()
     }
@@ -54,7 +56,7 @@ class ResizeDbfRealDataTest {
 
     @Test
     fun theWholeHealedWriteProducesFourReadableFiles() {
-        val dir = File(System.getProperty("user.home"), "ForestNavigator/FOR_NAV")
+        val dir = RealData.dir
         assumeTrue(File(dir, "access.shp").exists(), "real project not present")
         val shapes = ShpFormat.readShp(File(dir, "access.shp").readBytes(), -1e18, -1e18, 1e18, 1e18)
         val own = shapes.size   // whatever the layer holds today, not a fixed count

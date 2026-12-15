@@ -1,5 +1,7 @@
 package org.gcap.core.raster
 
+import org.gcap.core.RealData
+
 import org.gcap.core.nav.DemElevation
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -20,7 +22,7 @@ import javax.imageio.ImageIO
  */
 class BasemapRealDataTest {
 
-    private val dir = File(System.getenv("FORNAV_BASEMAP") ?: File(System.getProperty("user.home"), "ForestNavigator/basemap_build").path)
+    private val dir = RealData.basemap
     private val tiff = File(dir, "lower_mainland_mtb_5m.tif")
     private val demFile = File(dir, "lower_mainland_dem_25m.tif")
 

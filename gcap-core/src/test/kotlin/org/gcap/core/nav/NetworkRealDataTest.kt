@@ -1,5 +1,7 @@
 package org.gcap.core.nav
 
+import org.gcap.core.RealData
+
 import org.gcap.core.ShpFormat
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -21,7 +23,7 @@ class NetworkRealDataTest {
     private companion object { const val MAX_TEST_FEATURES = 6_000 }
 
     private val dir: File =
-        File(System.getenv("FORNAV_DATA") ?: File(System.getProperty("user.home"), "ForestNavigator/FOR_NAV").path)
+        RealData.dir
 
     /**
      * Features are capped: the survey folder's `roads` layer grew past 90,000 features,

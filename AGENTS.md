@@ -41,8 +41,9 @@ version first; don't wire it.
 makes Gradle run javac, which needs `jlink`, and this machine's JDK 21 has none. For the same reason
 `compileSdk` stays 34 (35 needs `jlink` too); `targetSdk` 35 builds fine against it.
 
-**Release builds are unsigned.** `signingConfigs` in `app/build.gradle.kts` is an empty
-TODO. Debug APKs install fine; a release APK will not sign as-is.
+**Release builds sign only with a keystore set outside the repo.** `app/build.gradle.kts` reads
+`FORESTNAV_KEYSTORE`, `FORESTNAV_KEY_ALIAS`, `FORESTNAV_STORE_PASSWORD` and `FORESTNAV_KEY_PASSWORD`
+from `~/.gradle/gradle.properties`; without them a release APK is unsigned. Debug APKs install fine.
 
 ## Constraints
 
@@ -57,11 +58,11 @@ SELECT. This is why "verified on emulator" claims in the design doc often stop a
 lists the points" rather than "layers drawn". Recorded in
 `docs/NAVIGATION_REQUIREMENTS.md` (~line 697).
 
-**Real-data tests write outside the repo.** Ten test classes read the survey layers and
-several write shapefiles to `~/ForestNavigator/flight_plan_export`. They skip
-themselves via `Assumptions.assumeTrue` when the data is absent.
-
-Data location: `FORNAV_DATA` env var, defaulting to `~/ForestNavigator/FOR_NAV`.
+**Real-data tests write outside the repo.** Many test classes read the survey layers and
+several write shapefiles to `~/ForestNavigator/flight_plan_export`. They skip themselves via
+`Assumptions.assumeTrue` when the data is absent. Every path comes from the test-side `RealData`
+object (one per module), never a literal: `FORNAV_ROOT` (default `~/ForestNavigator`),
+`FORNAV_DATA` (default `$FORNAV_ROOT/FOR_NAV`), `FORNAV_EXPORT`, `FORNAV_BASEMAP`.
 `:gcap-core` tests are configured for a 3 GB heap because of them — leave that alone.
 
 ## Where things live
@@ -94,6 +95,13 @@ unzip -p forest_navigator_ODS.ods content.xml | grep -oP '<text:p[^>]*>.{0,80}Re
 
 Text is split across XML runs, so a plain `grep` for a multi-word value can miss it
 entirely. Verify a lookup actually returns before concluding a value is absent.
+
+## Licence and third-party material
+
+MIT (`LICENSE`); dependencies and data sources are listed in `THIRD_PARTY_NOTICES.md` — update it
+when a dependency is added. No map, imagery or survey data goes into the repository: the Google
+orthophoto test (`RealJpegRasterTest`) keeps its reference PNG in the survey folder for that reason.
+Build outputs, APKs, `local.properties` and `graphify-out/` are git-ignored.
 
 ## Conventions
 

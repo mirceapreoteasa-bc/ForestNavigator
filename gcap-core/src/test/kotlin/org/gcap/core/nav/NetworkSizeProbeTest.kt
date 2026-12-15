@@ -1,5 +1,7 @@
 package org.gcap.core.nav
 
+import org.gcap.core.RealData
+
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import java.io.File
@@ -13,7 +15,7 @@ class NetworkSizeProbeTest {
 
     @Test
     fun `report build cost per real layer`() {
-        val dir = File(System.getProperty("user.home"), "ForestNavigator/FOR_NAV")
+        val dir = RealData.dir
         assumeTrue(dir.isDirectory, "survey folder not present")
         for (name in listOf("access", "trails", "roads")) {
             val shp = File(dir, "$name.shp")

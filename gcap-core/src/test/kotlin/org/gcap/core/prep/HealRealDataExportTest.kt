@@ -1,5 +1,7 @@
 package org.gcap.core.prep
 
+import org.gcap.core.RealData
+
 import org.gcap.core.ShpFormat
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -19,8 +21,8 @@ import java.io.File
  */
 class HealRealDataExportTest {
 
-    private val realDir = File(System.getProperty("user.home"), "ForestNavigator/FOR_NAV")
-    private val exportDir = File(System.getProperty("user.home"), "ForestNavigator/healing_export")
+    private val realDir = RealData.dir
+    private val exportDir = RealData.healingExport
 
     /** The four sidecars of a real layer, so the export can keep its attributes. */
     private fun sidecars(stem: String): Map<String, ByteArray> {

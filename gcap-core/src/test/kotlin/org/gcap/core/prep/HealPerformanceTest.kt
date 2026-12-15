@@ -1,5 +1,7 @@
 package org.gcap.core.prep
 
+import org.gcap.core.RealData
+
 import org.gcap.core.ShpFormat
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -16,7 +18,7 @@ import java.io.File
 class HealPerformanceTest {
 
     private fun realAccess(): List<LineHealing.Line> {
-        val f = File(System.getProperty("user.home"), "ForestNavigator/FOR_NAV/access.shp")
+        val f = RealData.file("access.shp")
         assumeTrue(f.exists(), "real project not present")
         // the extent arguments filter by bounding box: pass the whole plane
         val shapes = ShpFormat.readShp(f.readBytes(), -1e18, -1e18, 1e18, 1e18)

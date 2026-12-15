@@ -1,5 +1,7 @@
 package org.gcap.core.prep
 
+import org.gcap.core.RealData
+
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -17,7 +19,7 @@ class ParallelMergeRealDataTest {
 
     @Test
     fun `trails get thin enough to build a network`() {
-        val dir = File(System.getProperty("user.home"), "ForestNavigator/FOR_NAV")
+        val dir = RealData.dir
         assumeTrue(dir.isDirectory)
         val before = load(dir, "trails")
         println("MERGE trails before features=${before.size} " +
@@ -73,7 +75,7 @@ class ParallelMergeRealDataTest {
 
     @Test
     fun `roads merge without touching distinct roads`() {
-        val dir = File(System.getProperty("user.home"), "ForestNavigator/FOR_NAV")
+        val dir = RealData.dir
         assumeTrue(dir.isDirectory)
         val roads = File(dir, "roads.shp")
         assumeTrue(roads.isFile)

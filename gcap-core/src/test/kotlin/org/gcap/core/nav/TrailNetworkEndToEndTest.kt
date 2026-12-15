@@ -1,5 +1,7 @@
 package org.gcap.core.nav
 
+import org.gcap.core.RealData
+
 import org.gcap.core.prep.LineHealing
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.assumeTrue
@@ -18,7 +20,7 @@ class TrailNetworkEndToEndTest {
 
     @Test
     fun `a route follows the network rather than the straight line`() {
-        val dir = File(System.getProperty("user.home"), "ForestNavigator/FOR_NAV")
+        val dir = RealData.dir
         val shp = File(dir, "trails.shp")
         assumeTrue(shp.isFile, "trails layer not present")
 

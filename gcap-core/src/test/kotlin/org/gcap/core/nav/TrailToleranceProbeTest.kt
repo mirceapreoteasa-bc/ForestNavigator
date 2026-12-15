@@ -1,5 +1,7 @@
 package org.gcap.core.nav
 
+import org.gcap.core.RealData
+
 import org.junit.jupiter.api.Test
 import java.io.File
 
@@ -15,7 +17,7 @@ class TrailToleranceProbeTest {
 
     @Test
     fun `report regions against weld tolerance`() {
-        val dir = File(System.getProperty("user.home"), "ForestNavigator/FOR_NAV")
+        val dir = RealData.dir
         val shp = File(dir, "trails.shp")
         org.junit.jupiter.api.Assumptions.assumeTrue(shp.isFile, "trails layer not present")
 

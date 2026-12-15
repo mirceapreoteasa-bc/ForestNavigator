@@ -1,5 +1,7 @@
 package org.gcap.core.nav
 
+import org.gcap.core.RealData
+
 import org.gcap.core.ShpFormat
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assumptions.assumeTrue
@@ -12,7 +14,7 @@ import java.io.File
  */
 class RouteChainRealDataTest {
 
-    private val dir = File(System.getenv("FORNAV_DATA") ?: File(System.getProperty("user.home"), "ForestNavigator/FOR_NAV").path)
+    private val dir = RealData.dir
 
     /**
      * These tests measure the real flight survey, which needs Air_Calls_YR_4. A folder
@@ -122,7 +124,7 @@ class RouteChainRealDataTest {
         // flown rather than a chord between the calls
         val plan = FlightPlan.buildTraced(calls, raw, weldM = 500.0)
 
-        val outDir = File(System.getenv("FORNAV_EXPORT") ?: File(System.getProperty("user.home"), "ForestNavigator/flight_plan_export").path)
+        val outDir = RealData.export
         outDir.mkdirs()
         val prj = FlightPlanWriter.prjTextOf(dir, "Air_Calls_YR_4.shp")
         val writer = FlightPlanWriter(plan, calls)

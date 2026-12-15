@@ -1,5 +1,7 @@
 package org.gcap.core.nav
 
+import org.gcap.core.RealData
+
 import org.gcap.core.ShpFormat
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
@@ -11,7 +13,7 @@ import java.io.File
  */
 class TransitTransitionRealDataTest {
 
-    private val dir = File(System.getenv("FORNAV_DATA") ?: File(System.getProperty("user.home"), "ForestNavigator/FOR_NAV").path)
+    private val dir = RealData.dir
 
     /**
      * These tests measure the real flight survey, which needs Air_Calls_YR_4. A folder
@@ -140,7 +142,7 @@ class TransitTransitionRealDataTest {
     }
 
     private fun write(lines: List<DoubleArray>, checks: List<FlightLineSequence.LineCheck>) {
-        val out = File(System.getProperty("user.home"), "ForestNavigator/flight_plan_export")
+        val out = RealData.export
         out.mkdirs()
         val prj = File(dir, "flight_path.prj").let { if (it.exists()) it.readText() else "" }
         val nm = "flight_lines_1000_transit"

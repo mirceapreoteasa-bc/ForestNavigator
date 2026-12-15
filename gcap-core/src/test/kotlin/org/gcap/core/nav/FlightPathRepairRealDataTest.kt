@@ -1,5 +1,7 @@
 package org.gcap.core.nav
 
+import org.gcap.core.RealData
+
 import org.gcap.core.ShpFormat
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assumptions.assumeTrue
@@ -8,7 +10,7 @@ import java.io.File
 
 class FlightPathRepairRealDataTest {
 
-    private val dir = File(System.getenv("FORNAV_DATA") ?: File(System.getProperty("user.home"), "ForestNavigator/FOR_NAV").path)
+    private val dir = RealData.dir
 
     private fun lines(): List<DoubleArray> {
         val h = ShpFormat.shpHeader(File(dir, "flight_path.shp").readBytes())!!
@@ -53,7 +55,7 @@ class FlightPathRepairRealDataTest {
         println("REPAIR joined lines=${joined.size}, pieces in them=${joined.sumOf { it.featureIds.size }}")
 
         // export so it can be inspected in QGIS before any plan is built on it
-        val out = File(System.getProperty("user.home"), "ForestNavigator/flight_plan_export")
+        val out = RealData.export
         out.mkdirs()
         val prj = File(dir, "flight_path.prj").let { if (it.exists()) it.readText() else "" }
         // a feature is a list of points, each a flat e,n pair

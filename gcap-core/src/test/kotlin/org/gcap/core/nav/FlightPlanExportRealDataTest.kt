@@ -1,5 +1,7 @@
 package org.gcap.core.nav
 
+import org.gcap.core.RealData
+
 import org.gcap.core.ShpFormat
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
@@ -15,7 +17,7 @@ class FlightPlanExportRealDataTest {
     @TempDir
     lateinit var tmp: File
 
-    private val dir = File(System.getenv("FORNAV_DATA") ?: File(System.getProperty("user.home"), "ForestNavigator/FOR_NAV").path)
+    private val dir = RealData.dir
     private val dbf get() = File(dir, "Air_Calls_YR_4.dbf")
     private val prjFile get() = File(dir, "Air_Calls_YR_4.prj")
 

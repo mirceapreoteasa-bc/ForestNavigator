@@ -1,5 +1,7 @@
 package org.gcap.core.raster
 
+import org.gcap.core.RealData
+
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
@@ -14,12 +16,13 @@ import javax.imageio.ImageIO
 /**
  * A real JPEG-in-TIFF orthophoto, decoded through the strip and table handling, and
  * compared with a reference decode made by an independent tool (Pillow). Skipped when
- * the survey folder is not on this machine.
+ * the survey folder is not on this machine. The orthophoto and its reference are third-party imagery, so
+ * both stay in the survey folder, outside the repository.
  */
 class RealJpegRasterTest {
 
-    private val tiff = File(System.getProperty("user.home"), "ForestNavigator/FOR_NAV/google5m.tif")
-    private val reference = "/raster/google5m_ref_64.png"
+    private val tiff = RealData.file("google5m.tif")
+    private val reference = RealData.file("google5m_ref_64.png")
 
     /**
      * Stands in for the phone's decoder on the JVM.
@@ -41,7 +44,7 @@ class RealJpegRasterTest {
 
     @Test
     fun realJpegStripsMatchTheReferenceDecode() {
-        assumeTrue(tiff.exists(), "survey folder not present")
+        assumeTrue(tiff.exists() && reference.exists(), "survey folder not present")
         val raf = RandomAccessFile(tiff, "r")
         try {
             val src = object : ByteSource {
@@ -70,7 +73,7 @@ class RealJpegRasterTest {
             val out = IntArray(n * n)
             assertTrue(g.decodeWindow(window, n, n, out))
 
-            val ref = ImageIO.read(GeoTiffTestResources.stream(reference))
+            val ref = ImageIO.read(reference)
             // The colour conversion of this JVM stand-in is not Pillow's, so exact colours
             // are checked on the phone instead. What this test must prove is that the strip
             // bytes, the merged tables and the pixel placement are right: the brightness
@@ -104,7 +107,3 @@ private fun correlation(a: DoubleArray, b: DoubleArray): Double {
     return num / Math.sqrt(da * db)
 }
 
-private object GeoTiffTestResources {
-    fun stream(path: String) = RealJpegRasterTest::class.java.getResourceAsStream(path)
-        ?: error("missing test resource $path")
-}

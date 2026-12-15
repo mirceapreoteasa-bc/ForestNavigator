@@ -1,5 +1,7 @@
 package org.gcap.core.nav
 
+import org.gcap.core.RealData
+
 import org.gcap.core.ShpFormat
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
@@ -11,7 +13,7 @@ import java.io.File
  */
 class RepairSweepTest {
 
-    private val dir = File(System.getenv("FORNAV_DATA") ?: File(System.getProperty("user.home"), "ForestNavigator/FOR_NAV").path)
+    private val dir = RealData.dir
 
     private fun lines(): List<DoubleArray> {
         val h = ShpFormat.shpHeader(File(dir, "flight_path.shp").readBytes())!!

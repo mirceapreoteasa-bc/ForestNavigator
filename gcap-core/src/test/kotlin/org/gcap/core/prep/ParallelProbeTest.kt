@@ -1,5 +1,7 @@
 package org.gcap.core.prep
 
+import org.gcap.core.RealData
+
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import java.io.File
@@ -11,7 +13,7 @@ class ParallelProbeTest {
 
     @Test
     fun `report nearby parallel pairs`() {
-        val dir = File(System.getProperty("user.home"), "ForestNavigator/FOR_NAV")
+        val dir = RealData.dir
         assumeTrue(dir.isDirectory)
         for (name in listOf("trails", "roads", "access")) {
             val shp = File(dir, "$name.shp")

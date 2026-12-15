@@ -12,7 +12,7 @@ import java.io.File
  */
 class AutoSaveSettingTest {
 
-    private val p = File(System.getProperty("user.home"), "projects/ForestNavigator")
+    private val p = RealData.project
 
     @Test
     fun noSpreadsheetMeansTheAppDefault() {
