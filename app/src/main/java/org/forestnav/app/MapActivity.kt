@@ -267,7 +267,7 @@ class MapActivity : AppCompatActivity() {
         }
         mapView.onPanEnd = { updateOverlays() }
         mapView.pinchEnabled = pinchChosen()
-        mapView.centreLocked = centreLocked
+        mapView.centreLocked = !panMode
         mapView.onZoom = { settled ->
             val now = android.os.SystemClock.uptimeMillis()
             if (settled) {
@@ -302,23 +302,32 @@ class MapActivity : AppCompatActivity() {
 
     private var rootLayout: LinearLayout? = null
     private var leftPanel: android.widget.GridLayout? = null
+    /** The map follows the GPS fix. Set by Centre me (and Stop navigating, map start); Pan and Go to clear it. */
     private var follow = true
         set(v) {
+            val changed = field != v
             field = v
-            // a lock on the fix means nothing once the map stops following it
-            if (!v && centreLocked) centreLocked = false
+            // following the GPS is the GPS-centred mode, so it ends Pan mode
+            if (v && panMode) panMode = false
+            // Centre me's dot and Pan's hand show the mode
+            if (changed) refreshCommands()
         }
 
-    /** Centre me pressed twice: the map stays on the fix, a drag cannot move it and a two-finger zoom keeps it centred. */
-    private var centreLocked = false
+    /**
+     * The map has two modes, as in ShpPointCap. GPS-centred (Centre me, the default): the map follows the fix,
+     * a one-finger drag does not move it and a two-finger zoom scales about the middle. Pan mode (Pan): a
+     * one-finger drag moves the map and a two-finger zoom scales about the fingers; the map stops following
+     * until Centre me. Outside Pan mode a Go to / revealed point stays put the same way, until Pan or Centre me.
+     */
+    private var panMode = false
         set(v) {
             if (field == v) return
             field = v
-            if (::mapView.isInitialized) mapView.centreLocked = v
-            relayout()
+            if (::mapView.isInitialized) mapView.centreLocked = !v
+            if (v) follow = false
+            refreshCommands()
         }
 
-    private var lastCentreTapMs = 0L
     private val PREF_PINCH = "two_finger_zoom"
     private var lastPinchLoadAtMs = 0L
 
@@ -332,30 +341,25 @@ class MapActivity : AppCompatActivity() {
         toast(if (on) "Two-finger zoom is on." else "Two-finger zoom is off. Use Zoom + and Zoom \u2212.")
     }
 
-    /**
-     * `Centre me`: one press centres and follows, a second press within [CENTRE_LOCK_MS] locks the map on the fix.
-     * While locked a press unlocks (and centres again).
-     */
+    /** `Centre me`: the GPS-centred mode. The map centres on the fix and follows it; Pan mode ends. */
     private fun onCentreMePressed() {
-        val now = android.os.SystemClock.uptimeMillis()
-        if (centreLocked) {
-            centreLocked = false
-            lastCentreTapMs = 0L
-            centreOnMe()
-            toast("Centre unlocked: dragging pans the map again.")
-            return
-        }
-        val second = now - lastCentreTapMs <= CENTRE_LOCK_MS
-        lastCentreTapMs = now
+        if (latestLoc != null) panMode = false
         centreOnMe()
-        if (second && follow) {
-            lastCentreTapMs = 0L
-            centreLocked = true
-            toast("Centre locked on the GPS position. Press Centre me to unlock.")
-        }
     }
 
-    private val CENTRE_LOCK_MS = 450L
+    /** Centre me is "on" (red dot) in the GPS-centred mode: the open map follows the fix. */
+    private fun centreOn(): Boolean = mapStarted && follow && !panMode
+
+    /** Pan is "on" (red hand) while Pan mode is on. */
+    private fun panOn(): Boolean = mapStarted && panMode
+
+    /** `Pan`: one-finger drags move the map, which stops following the GPS until Centre me. */
+    private fun startPanMode() {
+        if (!mapStarted) { toast("Start map first"); return }
+        goToPinned = false
+        panMode = true
+        toast("Pan on: drag the map. Centre me follows the GPS again.")
+    }
 
     /** Map orientation: course, waypoint, or north. Cycled by the "Map up" button. */
     private val orientation = OrientationController()
@@ -510,7 +514,6 @@ class MapActivity : AppCompatActivity() {
             val on = isOn(b.id)
             val label = when {
                 b.id == "map_up" -> mapUpLabel()
-                b.id == "centre_me" && centreLocked -> "Centre LOCKED"
                 else -> b.label(navMode, on)
             }
             Command(label, actionFor(b.id, on), b.id in COMMAND_IDS, hidden = !b.visibleIn(navMode), id = b.id, on = on)
@@ -540,7 +543,7 @@ class MapActivity : AppCompatActivity() {
         "centre_me" -> { { onCentreMePressed() } }
         "zoom_in" -> { { stepZoom(finer = true) } }
         "zoom_out" -> { { stepZoom(finer = false) } }
-        "pan" -> { { goToPinned = false; centreLocked = false; toast("Drag the map to pan") } }
+        "pan" -> { { startPanMode() } }
         "map_up" -> { { showMapUpPicker() } }
         "auto_zoom" -> { { toggleAutoZoom() } }
         // The old button built every layer at once and ran out of memory on a large one.
@@ -5847,10 +5850,10 @@ private fun verifyZone(dir: SafMapDir): org.gcap.core.nav.WorkingZone.Decision? 
             cmd.on -> {
                 fill = 0xFF8B0000.toInt(); border = 0xFF81D4FA.toInt(); textColor = 0xFFFFF59D.toInt()
             }
-            // Pan and Centre me are icons on a light face; locked, Centre me turns amber.
+            // Pan and Centre me are icons on a light face; their pictures turn red while their mode is on.
             cmd.id == "pan" -> { fill = 0xFFE3F2FD.toInt(); border = 0xFF1565C0.toInt(); textColor = 0xFF000000.toInt() }
             cmd.id == "centre_me" -> {
-                fill = if (centreLocked) 0xFFFFB300.toInt() else 0xFFE3F2FD.toInt()
+                fill = 0xFFE3F2FD.toInt()
                 border = 0xFF1565C0.toInt(); textColor = 0xFF000000.toInt()
             }
             cmd.id == "stop_navigating" -> { fill = 0xFFFFFFFF.toInt(); border = 0xFF8B0000.toInt(); textColor = 0xFFFFFFFF.toInt() }
@@ -5897,9 +5900,11 @@ private fun verifyZone(dir: SafMapDir): org.gcap.core.nav.WorkingZone.Decision? 
             android.view.View.MeasureSpec.UNSPECIFIED,
         )
         minimumHeight = (measuredHeight * MAIN_BUTTON_HEIGHT_SCALE).toInt()
+        // On/off by the picture's colour (as in ShpPointCap): Centre me's dot turns red while the map follows
+        // the GPS, Pan's hand turns red while the map has been moved by hand (not following, not pinned by Go to).
         val icon = when (cmd.id) {
-            "pan" -> R.drawable.ic_pan_hand
-            "centre_me" -> R.drawable.ic_locate_me
+            "pan" -> if (panOn()) R.drawable.ic_pan_hand_on else R.drawable.ic_pan_hand
+            "centre_me" -> if (centreOn()) R.drawable.ic_locate_me_on else R.drawable.ic_locate_me
             "stop_navigating" -> R.drawable.ic_stop_sign
             else -> null
         }
@@ -6006,6 +6011,7 @@ private fun verifyZone(dir: SafMapDir): org.gcap.core.nav.WorkingZone.Decision? 
 
     /** Set by Go to… so the map stays put until the user takes over. */
     private var goToPinned = false
+        set(v) { val changed = field != v; field = v; if (changed) refreshCommands() }
 
     /**
      * `Go to…`: list the values of the chosen field and centre the map on one.
@@ -6121,6 +6127,7 @@ private fun verifyZone(dir: SafMapDir): org.gcap.core.nav.WorkingZone.Decision? 
                 return@run
             }
             follow = false
+            panMode = false
             mapView.centerE = c[0]
             mapView.centerN = c[1]
             // fixed on purpose: the user picks a scale they know, so it is not carried over

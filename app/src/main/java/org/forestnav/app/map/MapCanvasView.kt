@@ -1342,8 +1342,8 @@ class MapCanvasView @JvmOverloads constructor(
     var pinchEnabled: Boolean = true
 
     /**
-     * The view is held on the GPS fix (Centre me pressed twice). A drag does not pan and a two-finger zoom
-     * scales about the middle of the screen, so the fix stays where it is while navigating.
+     * Not in Pan mode (GPS-centred, or held on a Go to point): a one-finger drag does not pan and a two-finger
+     * zoom scales about the middle of the screen, so the fix stays where it is while navigating.
      */
     var centreLocked: Boolean = false
 
